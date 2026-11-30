@@ -1,8 +1,9 @@
 // @ts-check
 
 /**
- * Pure domain catalog, normalization, permission filtering, conflict detection,
- * and 4-view navigation builder for Config Lens.
+ * Pure domain catalog, normalization, permission filtering, value
+ * equivalence, domain classification, ecosystem clustering, and conflict
+ * detection for Config Lens.
  *
  * Zero Foundry globals are required at import time so every normalization,
  * domain classification, ecosystem clustering, and conflict-ordering rule is
@@ -17,7 +18,6 @@
  * @typedef {import('../../types/config-lens.d.ts').BuiltinDomainId} BuiltinDomainId
  * @typedef {import('../../types/config-lens.d.ts').ModifierKey} ModifierKey
  * @typedef {import('../../types/config-lens.d.ts').PrecedenceLabel} PrecedenceLabel
- * @typedef {import('../../types/config-lens.d.ts').StatusBucketId} StatusBucketId
  * @typedef {import('../../types/config-lens.d.ts').RawPackageMeta} RawPackageMeta
  * @typedef {import('../../types/config-lens.d.ts').RawSettingConfig} RawSettingConfig
  * @typedef {import('../../types/config-lens.d.ts').RawMenuConfig} RawMenuConfig
@@ -35,12 +35,9 @@
  * @typedef {import('../../types/config-lens.d.ts').KeybindingConflictParticipant} KeybindingConflictParticipant
  * @typedef {import('../../types/config-lens.d.ts').KeybindingConflictGroup} KeybindingConflictGroup
  * @typedef {import('../../types/config-lens.d.ts').SourceDirectoryEntry} SourceDirectoryEntry
- * @typedef {import('../../types/config-lens.d.ts').DomainNavGroup} DomainNavGroup
  * @typedef {import('../../types/config-lens.d.ts').EcosystemMemberNode} EcosystemMemberNode
  * @typedef {import('../../types/config-lens.d.ts').EcosystemNavGroup} EcosystemNavGroup
- * @typedef {import('../../types/config-lens.d.ts').FavoritesNavBucket} FavoritesNavBucket
  * @typedef {import('../../types/config-lens.d.ts').ConfigCatalog} ConfigCatalog
- * @typedef {import('../../types/config-lens.d.ts').CustomDomainGroup} CustomDomainGroup
  * @typedef {import('../../types/config-lens.d.ts').RecentChangeRecord} RecentChangeRecord
  */
 
@@ -49,6 +46,12 @@ export const KEYBINDING_PRECEDENCE = Object.freeze({
   NORMAL: 1,
   DEFERRED: 2
 });
+
+/** Physical modifier key codes that modules commonly bind as held-state keys. */
+const HELD_MODIFIER_KEYS = new Set([
+  "shiftleft", "shiftright", "altleft", "altright",
+  "controlleft", "controlright", "metaleft", "metaright", "osleft", "osright"
+]);
 
 export const MODIFIER_ORDER = /** @type {readonly ModifierKey[]} */ (
   Object.freeze(["Control", "Alt", "Shift", "Meta"])
@@ -375,6 +378,184 @@ export function deepEqual(left, right, seen = new WeakMap()) {
     if (!deepEqual(leftObj[key], rightObj[key], seen)) return false;
   }
   return true;
+}
+
+/** CSS named colors that modules commonly use as setting defaults. */
+const NAMED_COLORS = Object.freeze(/** @type {Record<string, string>} */ ({
+  white: "#ffffff",
+  black: "#000000",
+  red: "#ff0000",
+  lime: "#00ff00",
+  green: "#008000",
+  blue: "#0000ff",
+  yellow: "#ffff00",
+  cyan: "#00ffff",
+  aqua: "#00ffff",
+  magenta: "#ff00ff",
+  fuchsia: "#ff00ff",
+  gray: "#808080",
+  grey: "#808080",
+  silver: "#c0c0c0",
+  maroon: "#800000",
+  olive: "#808000",
+  purple: "#800080",
+  teal: "#008080",
+  navy: "#000080",
+  orange: "#ffa500"
+}));
+
+/**
+ * Normalize a color setting value into lowercase `#rrggbb` form when possible.
+ * Accepts Foundry `Color` instances (which extend `Number`), integers, hex
+ * strings in short or long form, and common CSS color names. Empty values
+ * normalize to `null`; unrecognized strings are returned trimmed and lowercased.
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+export function normalizeColorValue(value) {
+  let raw = value;
+  if (raw instanceof Number) raw = raw.valueOf();
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= 0 && raw <= 0xffffff
+      ? `#${raw.toString(16).padStart(6, "0")}`
+      : raw;
+  }
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") return raw;
+  const text = raw.trim().toLowerCase();
+  if (!text) return null;
+  if (Object.hasOwn(NAMED_COLORS, text)) return NAMED_COLORS[text];
+  const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/.exec(text);
+  if (short) return `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`;
+  return text;
+}
+
+/**
+ * Read a value as a color when it unambiguously is one: a Foundry `Color`
+ * object (a `Number` subclass), a hex string, or a CSS color name.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function asColorValue(value) {
+  if (value instanceof Number && value.constructor !== Number) {
+    const normalized = normalizeColorValue(value);
+    return typeof normalized === "string" ? normalized : null;
+  }
+  if (typeof value !== "string") return null;
+  const text = value.trim().toLowerCase();
+  if (!/^#([0-9a-f]{3}|[0-9a-f]{6})$/.test(text) && !Object.hasOwn(NAMED_COLORS, text)) return null;
+  const normalized = normalizeColorValue(text);
+  return typeof normalized === "string" ? normalized : null;
+}
+
+/**
+ * @param {unknown} left
+ * @param {unknown} right
+ * @returns {number}
+ */
+function compareCanonicalValues(left, right) {
+  const a = JSON.stringify(left) ?? "";
+  const b = JSON.stringify(right) ?? "";
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+/**
+ * Convert a setting value into a canonical JSON-like structure for semantic
+ * comparison: unwraps primitive wrapper objects, turns Sets into sorted arrays
+ * and Maps into key-sorted objects, serializes data models through `toJSON`,
+ * and normalizes colors for color controls.
+ * @param {unknown} value
+ * @param {SettingControlKind} [controlKind]
+ * @param {WeakSet<object>} [seen]
+ * @returns {unknown}
+ */
+export function canonicalizeSettingValue(value, controlKind = "unknown", seen = new WeakSet()) {
+  if (controlKind === "color") return normalizeColorValue(value);
+  if (value === undefined) return null;
+  if (value instanceof Number || value instanceof String || value instanceof Boolean) return value.valueOf();
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return null;
+  seen.add(value);
+
+  if (value instanceof Date) return value.getTime();
+  if (value instanceof Set) {
+    return [...value].map(item => canonicalizeSettingValue(item, "unknown", seen)).sort(compareCanonicalValues);
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => canonicalizeSettingValue(item, "unknown", seen));
+  }
+
+  /** @type {Array<[string, unknown]>} */
+  let entries;
+  if (value instanceof Map) {
+    entries = [...value.entries()].map(([k, v]) => [String(k), v]);
+  } else {
+    const proto = Object.getPrototypeOf(value);
+    const toJSON = /** @type {{ toJSON?: unknown }} */ (value).toJSON;
+    if (proto !== Object.prototype && proto !== null && typeof toJSON === "function") {
+      try {
+        return canonicalizeSettingValue(toJSON.call(value), "unknown", seen);
+      } catch {
+        // Fall through to own enumerable properties.
+      }
+    }
+    entries = Object.entries(/** @type {Record<string, unknown>} */ (value));
+  }
+
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  for (const [k, v] of entries.sort(([a], [b]) => (a < b ? -1 : (a > b ? 1 : 0)))) {
+    if (v === undefined) continue;
+    out[k] = canonicalizeSettingValue(v, "unknown", seen);
+  }
+  return out;
+}
+
+/**
+ * Decide whether two values of the same setting mean the same thing.
+ *
+ * Values are compared after canonicalization, so a Set equals the array with
+ * the same members, a Foundry `Color` equals its hex string, and `white`
+ * equals `#ffffff`. Select keys compare as strings (Foundry stores choice keys
+ * as strings), numeric settings compare numerically, and string-like settings
+ * treat `""`, `null`, and `undefined` as the same empty value.
+ *
+ * @param {unknown} left
+ * @param {unknown} right
+ * @param {Partial<Pick<SettingRecord, "controlKind" | "valueType">>} [setting]
+ * @returns {boolean}
+ */
+export function areSettingValuesEquivalent(left, right, setting = {}) {
+  if (deepEqual(left, right)) return true;
+  const controlKind = setting.controlKind ?? "unknown";
+  const valueType = setting.valueType ?? "unknown";
+  const a = canonicalizeSettingValue(left, controlKind);
+  const b = canonicalizeSettingValue(right, controlKind);
+  if (deepEqual(a, b)) return true;
+
+  const stringLike = valueType === "string"
+    || controlKind === "text"
+    || controlKind === "file"
+    || controlKind === "color"
+    || controlKind === "select";
+  const isEmpty = (/** @type {unknown} */ v) => v === null || v === "";
+  if (stringLike && isEmpty(a) && isEmpty(b)) return true;
+
+  // Colors stored as plain strings or Foundry Color objects outside a color field.
+  const leftColor = asColorValue(left);
+  const rightColor = asColorValue(right);
+  if (leftColor !== null && rightColor !== null) return leftColor === rightColor;
+
+  const isPrimitive = (/** @type {unknown} */ v) => typeof v === "string" || typeof v === "number" || typeof v === "boolean";
+  if (!isPrimitive(a) || !isPrimitive(b)) return false;
+  // Choice keys are stored as strings; some modules register a default that differs only in case.
+  if (controlKind === "select" && String(a).toLowerCase() === String(b).toLowerCase()) return true;
+  if (valueType === "number" && a !== "" && b !== "") {
+    const numA = Number(a);
+    const numB = Number(b);
+    if (Number.isFinite(numA) && numA === numB) return true;
+  }
+  return false;
 }
 
 /**
@@ -849,6 +1030,7 @@ export function classifyFunctionalDomain(item) {
  *   system?: RawPackageMeta | null;
  *   moduleMetaMap: Map<string, RawPackageMeta>;
  *   starredSettings: Set<string>;
+ *   recentSettings?: Set<string>;
  * }} ctx
  * @returns {SettingRecord | null}
  */
@@ -874,7 +1056,7 @@ export function normalizeSettingRecord(raw, ctx) {
 
   const defaultValue = raw.default;
   const currentValue = raw.value !== undefined ? raw.value : defaultValue;
-  const isModified = !deepEqual(currentValue, defaultValue);
+  const isModified = !areSettingValuesEquivalent(currentValue, defaultValue, inferred);
   const choicesText = inferred.choices
     ? inferred.choices.map(c => `${c.label} ${c.englishLabel}`).join(" ")
     : "";
@@ -916,8 +1098,8 @@ export function normalizeSettingRecord(raw, ctx) {
     isModified,
     requiresReload: raw.requiresReload === true,
     domainId,
-    customGroupIds: [],
     starred: ctx.starredSettings.has(id),
+    recentlyChanged: ctx.recentSettings?.has(id) ?? false,
     nullable: inferred.nullable,
     integer: inferred.integer
   };
@@ -979,7 +1161,6 @@ export function normalizeMenuRecord(raw, ctx) {
     restricted,
     playerVisible: !restricted,
     domainId,
-    customGroupIds: [],
     starred: ctx.starredMenus.has(id)
   };
 }
@@ -1085,7 +1266,6 @@ export function normalizeKeybindingRecord(raw, fallbackOrder, ctx) {
     conflictKeys: [],
     hasConflict: false,
     domainId,
-    customGroupIds: [],
     starred: ctx.starredKeybindings.has(id)
   };
 }
@@ -1214,7 +1394,10 @@ export function detectKeybindingConflicts(keybindings, options = {}) {
     for (let i = 0; i < participants.length; i++) {
       participants[i].rank = i + 1;
     }
-    const isConflict = participants.length >= 2;
+    // Bare modifier keys (Shift, Alt, Control, Meta) are read as held state by
+    // many modules at once, so sharing them is expected rather than a conflict.
+    const isHeldModifier = HELD_MODIFIER_KEYS.has(bucket.combo.key.toLowerCase()) && bucket.combo.modifiers.length === 0;
+    const isConflict = participants.length >= 2 && !isHeldModifier;
     /** @type {KeybindingConflictGroup} */
     const group = {
       comboKey,
@@ -1748,113 +1931,6 @@ function buildSingleEcosystem(
 }
 
 /**
- * Build the 4th navigation view: Favorites & Status buckets for both
- * Settings mode and Keybindings mode.
- *
- * @param {readonly SettingRecord[]} settingsList
- * @param {readonly MenuRecord[]} menusList
- * @param {readonly KeybindingRecord[]} keybindingsList
- * @param {readonly RecentChangeRecord[]} recentChanges
- * @returns {ConfigCatalog["favoritesBuckets"]}
- */
-function buildFavoritesBuckets(settingsList, menusList, keybindingsList, recentChanges) {
-  const visibleSettingIds = new Set(settingsList.map(s => s.id));
-
-  const starredSettingAndMenuIds = [
-    ...settingsList.filter(s => s.starred).map(s => s.id),
-    ...menusList.filter(m => m.starred).map(m => m.id)
-  ];
-  const modifiedSettingIds = settingsList.filter(s => s.isModified).map(s => s.id);
-  const reloadSettingIds = settingsList.filter(s => s.requiresReload).map(s => s.id);
-
-  const sortedRecent = [...recentChanges]
-    .filter(r => r && r.kind === "setting" && visibleSettingIds.has(r.id))
-    .sort((a, b) => b.timestamp - a.timestamp);
-  /** @type {string[]} */
-  const recentSettingIds = [];
-  /** @type {Set<string>} */
-  const seenRecent = new Set();
-  for (const rec of sortedRecent) {
-    if (seenRecent.has(rec.id)) continue;
-    seenRecent.add(rec.id);
-    recentSettingIds.push(rec.id);
-  }
-
-  /** @type {FavoritesNavBucket[]} */
-  const settingsBuckets = [
-    {
-      id: "starred",
-      mode: "settings",
-      labelKey: "CONFIGLENS.Bucket.starred",
-      icon: "fa-solid fa-star",
-      itemIds: starredSettingAndMenuIds,
-      count: starredSettingAndMenuIds.length
-    },
-    {
-      id: "modified",
-      mode: "settings",
-      labelKey: "CONFIGLENS.Bucket.modified",
-      icon: "fa-solid fa-pen-to-square",
-      itemIds: modifiedSettingIds,
-      count: modifiedSettingIds.length
-    },
-    {
-      id: "recent",
-      mode: "settings",
-      labelKey: "CONFIGLENS.Bucket.recent",
-      icon: "fa-solid fa-clock-rotate-left",
-      itemIds: recentSettingIds,
-      count: recentSettingIds.length
-    },
-    {
-      id: "reload",
-      mode: "settings",
-      labelKey: "CONFIGLENS.Bucket.reload",
-      icon: "fa-solid fa-rotate",
-      itemIds: reloadSettingIds,
-      count: reloadSettingIds.length
-    }
-  ];
-
-  const conflictKeybindingIds = keybindingsList.filter(k => k.hasConflict).map(k => k.id);
-  const modifiedKeybindingIds = keybindingsList.filter(k => k.isModified).map(k => k.id);
-  const starredKeybindingIds = keybindingsList.filter(k => k.starred).map(k => k.id);
-
-  /** @type {FavoritesNavBucket[]} */
-  const keybindingsBuckets = [
-    {
-      id: "conflicts",
-      mode: "keybindings",
-      labelKey: "CONFIGLENS.Bucket.conflicts",
-      icon: "fa-solid fa-triangle-exclamation",
-      itemIds: conflictKeybindingIds,
-      count: conflictKeybindingIds.length
-    },
-    {
-      id: "modified",
-      mode: "keybindings",
-      labelKey: "CONFIGLENS.Bucket.modified",
-      icon: "fa-solid fa-pen-to-square",
-      itemIds: modifiedKeybindingIds,
-      count: modifiedKeybindingIds.length
-    },
-    {
-      id: "starred",
-      mode: "keybindings",
-      labelKey: "CONFIGLENS.Bucket.starred",
-      icon: "fa-solid fa-star",
-      itemIds: starredKeybindingIds,
-      count: starredKeybindingIds.length
-    }
-  ];
-
-  return {
-    settings: settingsBuckets,
-    keybindings: keybindingsBuckets
-  };
-}
-
-/**
  * Build the complete normalized ConfigCatalog from raw Foundry setting, menu,
  * keybinding, mouse action, package, and user preference inputs.
  *
@@ -1871,11 +1947,11 @@ export function buildConfigCatalog(input) {
   const system = input?.system ?? null;
   const prefs = input?.prefs ?? null;
   const recentChanges = Array.isArray(input?.recentChanges) ? input.recentChanges : [];
+  const recentSettings = new Set(recentChanges.filter(r => r && r.kind === "setting").map(r => String(r.id)));
 
   const starredSettings = new Set(prefs?.starredSettings ?? []);
   const starredMenus = new Set(prefs?.starredMenus ?? []);
   const starredKeybindings = new Set(prefs?.starredKeybindings ?? []);
-  const customGroups = Array.isArray(prefs?.customGroups) ? prefs.customGroups : [];
 
   /** @type {Map<string, RawPackageMeta>} */
   const moduleMetaMap = new Map();
@@ -1896,7 +1972,7 @@ export function buildConfigCatalog(input) {
   const settingsList = [];
 
   for (const raw of input?.settings ?? []) {
-    const record = normalizeSettingRecord(raw, { isGM, system, moduleMetaMap, starredSettings });
+    const record = normalizeSettingRecord(raw, { isGM, system, moduleMetaMap, starredSettings, recentSettings });
     if (!record) continue;
     allSettings.set(record.id, record);
     const visible = record.config && (isGM || record.scope !== "world");
@@ -2030,109 +2106,8 @@ export function buildConfigCatalog(input) {
   /** @type {Map<string, SourceDirectoryEntry>} */
   const sources = new Map(sourcesList.map(s => [s.id, s]));
 
-  // 7. Build Functional Domains + merge user custom groups.
-  /** @type {Map<string, DomainNavGroup>} */
-  const domainMap = new Map();
-  for (const meta of BUILTIN_DOMAINS) {
-    domainMap.set(meta.id, {
-      id: meta.id,
-      labelKey: meta.labelKey,
-      label: meta.fallbackLabel,
-      icon: meta.icon,
-      isCustom: false,
-      settingIds: [],
-      menuIds: [],
-      keybindingIds: [],
-      modifiedSettingCount: 0,
-      modifiedKeybindingCount: 0,
-      conflictCount: 0
-    });
-  }
-
-  for (const s of settingsList) {
-    const group = domainMap.get(s.domainId) ?? domainMap.get("other");
-    if (!group) continue;
-    group.settingIds.push(s.id);
-    if (s.isModified) group.modifiedSettingCount++;
-  }
-  for (const m of menusList) {
-    const group = domainMap.get(m.domainId) ?? domainMap.get("other");
-    if (!group) continue;
-    group.menuIds.push(m.id);
-  }
-  for (const k of keybindingsList) {
-    const group = domainMap.get(k.domainId) ?? domainMap.get("other");
-    if (!group) continue;
-    group.keybindingIds.push(k.id);
-    if (k.isModified) group.modifiedKeybindingCount++;
-    if (k.hasConflict) group.conflictCount++;
-  }
-
-  /** @type {DomainNavGroup[]} */
-  const domains = [...domainMap.values()];
-
-  for (const custom of customGroups) {
-    if (!custom || typeof custom !== "object") continue;
-    const rawId = String(custom.id || "").trim();
-    const name = String(custom.name || "").trim();
-    if (!rawId || !name) continue;
-    const groupId = rawId.startsWith("custom:") ? rawId : `custom:${rawId}`;
-    /** @type {string[]} */
-    const settingIds = [];
-    /** @type {string[]} */
-    const menuIds = [];
-    /** @type {string[]} */
-    const keybindingIds = [];
-    let modifiedSettingCount = 0;
-    let modifiedKeybindingCount = 0;
-    let conflictCount = 0;
-    const seen = new Set();
-
-    for (const itemId of custom.itemIds ?? []) {
-      const id = String(itemId || "").trim();
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-
-      const setting = settings.get(id);
-      if (setting) {
-        settingIds.push(id);
-        if (setting.isModified) modifiedSettingCount++;
-        if (!setting.customGroupIds.includes(groupId)) setting.customGroupIds.push(groupId);
-      }
-      const menu = menus.get(id);
-      if (menu) {
-        menuIds.push(id);
-        if (!menu.customGroupIds.includes(groupId)) menu.customGroupIds.push(groupId);
-      }
-      const kb = keybindings.get(id);
-      if (kb) {
-        keybindingIds.push(id);
-        if (kb.isModified) modifiedKeybindingCount++;
-        if (kb.hasConflict) conflictCount++;
-        if (!kb.customGroupIds.includes(groupId)) kb.customGroupIds.push(groupId);
-      }
-    }
-
-    domains.push({
-      id: groupId,
-      labelKey: null,
-      label: name,
-      icon: "fa-solid fa-bookmark",
-      isCustom: true,
-      settingIds,
-      menuIds,
-      keybindingIds,
-      modifiedSettingCount,
-      modifiedKeybindingCount,
-      conflictCount
-    });
-  }
-
-  // 8. Build Module Ecosystems navigation groups.
+  // 7. Build Module Ecosystems navigation groups.
   const ecosystems = buildEcosystemNavGroups(sources, moduleMetaMap, system, locale);
-
-  // 9. Build Favorites & Status buckets.
-  const favoritesBuckets = buildFavoritesBuckets(settingsList, menusList, keybindingsList, recentChanges);
 
   return {
     isGM,
@@ -2148,9 +2123,7 @@ export function buildConfigCatalog(input) {
     mouseActions,
     sources,
     sourcesList,
-    domains,
     ecosystems,
-    favoritesBuckets,
     conflicts,
     comboIndex
   };

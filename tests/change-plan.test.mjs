@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  deepClone,
   DEFAULT_PROTECTED_KEYS,
   MODIFIER_ORDER,
   addEditableKeybinding,
@@ -618,4 +619,26 @@ test("recent change history ring buffer & one-click rollback staging with permis
   assert.equal(areKeybindingListsEqual([{ key: "KeyA", modifiers: ["Shift", "Control"] }], [{ key: "KeyA", modifiers: ["CONTROL", "SHIFT"] }]), true);
   assert.deepEqual(normalizeKeybindingCombo({ key: "KeyA", modifiers: ["ALT", "alt"] }), { key: "KeyA", modifiers: ["Alt"] });
   assert.equal(normalizeKeybindingCombos([{ key: "KeyA", modifiers: [] }, { key: "KeyA", modifiers: [] }]).length, 1);
+});
+
+test("deepClone keeps class instances and Sets so drafts compare by meaning", () => {
+  class Color extends Number {}
+  const color = new Color(0xffcd00);
+  assert.equal(deepClone(color), color, "Color objects are kept as-is instead of becoming {}");
+  const set = new Set(["acr", "ath"]);
+  const cloned = deepClone(set);
+  assert.ok(cloned instanceof Set);
+  assert.notEqual(cloned, set);
+  assert.deepEqual([...cloned], ["acr", "ath"]);
+
+  // A Set-valued setting at its default stays clean, and an equivalent draft prunes itself.
+  const setting = {
+    id: "dnd5e.defaultSkills", namespace: "dnd5e", key: "defaultSkills", name: "Default Skills", sourceTitle: "D&D 5e",
+    scope: "world", editable: true, controlKind: "json", valueType: "array", choices: null, range: null,
+    nullable: false, integer: false, requiresReload: false, defaultValue: [], currentValue: new Set()
+  };
+  const staged = stageSettingChange(createChangePlan(), setting, "[]");
+  assert.equal(staged.validation.ok, true);
+  assert.equal(staged.plan.settings.size, 0, "[] equals the empty Set, so no draft is kept");
+  assert.equal(formatSettingValue(new Set(["b", "a"]), setting), '["a","b"]');
 });

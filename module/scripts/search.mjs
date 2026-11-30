@@ -35,6 +35,7 @@ import {
  * @typedef {import('../../types/config-lens.d.ts').SearchHitSource} SearchHitSource
  * @typedef {import('../../types/config-lens.d.ts').SearchHitAttribution} SearchHitAttribution
  * @typedef {import('../../types/config-lens.d.ts').SearchResultItem} SearchResultItem
+ * @typedef {import('../../types/config-lens.d.ts').SearchMatchTier} SearchMatchTier
  * @typedef {import('../../types/config-lens.d.ts').SearchGroupDistribution} SearchGroupDistribution
  * @typedef {import('../../types/config-lens.d.ts').SearchQueryOptions} SearchQueryOptions
  * @typedef {import('../../types/config-lens.d.ts').SearchResult} SearchResult
@@ -725,8 +726,35 @@ export function matchPinyin(text, rawQuery) {
 }
 
 /**
- * Fuzzy ordered subsequence match returning a quality-gated score and highlight
- * ranges. Rejects widely scattered incidental hits on long text.
+ * Split text into words for fuzzy matching: runs of Latin letters and digits
+ * (split again at camelCase boundaries) and runs of CJK characters.
+ * @param {string} text
+ * @returns {Array<{ start: number; end: number }>}
+ */
+function splitFuzzyWords(text) {
+  /** @type {Array<{ start: number; end: number }>} */
+  const words = [];
+  let start = -1;
+  /** @type {"latin" | "cjk" | null} */
+  let kind = null;
+  for (let i = 0; i <= text.length; i++) {
+    const ch = i < text.length ? text[i] : "";
+    const charKind = /[A-Za-z0-9]/.test(ch) ? "latin" : (ch && CJK_CHAR_RE.test(ch) ? "cjk" : null);
+    const camelBreak = charKind === "latin" && kind === "latin" && /[A-Z]/.test(ch) && /[a-z]/.test(text[i - 1]);
+    if (start >= 0 && (charKind !== kind || camelBreak)) {
+      words.push({start, end: i});
+      start = -1;
+    }
+    if (charKind && start < 0) start = i;
+    kind = charKind;
+  }
+  return words;
+}
+
+/**
+ * Fuzzy ordered subsequence match confined to a single word, so letters are
+ * never stitched together across separate words. Returns a quality-gated score
+ * and highlight ranges.
  *
  * @param {string} text
  * @param {string} queryLower
@@ -734,69 +762,49 @@ export function matchPinyin(text, rawQuery) {
  * @returns {{ score: number; ranges: HighlightRange[] } | null}
  */
 function matchFuzzy(text, queryLower, allowLongProse) {
-  if (!text || queryLower.length < 2) return null;
+  if (!text || queryLower.length < 2 || /\s/.test(queryLower)) return null;
   if (!allowLongProse && text.length > 120) return null;
 
   const textLower = text.toLowerCase();
-  /** @type {number[]} */
-  const indices = [];
-  let cursor = 0;
+  /** @type {{ score: number; ranges: HighlightRange[] } | null} */
+  let best = null;
 
-  for (let qi = 0; qi < queryLower.length; qi++) {
-    const ch = queryLower[qi];
-    let found = textLower.indexOf(ch, cursor);
-    if (found < 0) return null;
-
-    // Prefer a word-boundary match if available within a tight lookahead.
-    const lookaheadLimit = Math.min(textLower.length, found + 16);
-    if (found > 0 && /[a-z0-9]/.test(textLower[found - 1])) {
-      let probe = found + 1;
-      while (probe < lookaheadLimit) {
-        const nextIdx = textLower.indexOf(ch, probe);
-        if (nextIdx < 0 || nextIdx >= lookaheadLimit) break;
-        if (!/[a-z0-9]/.test(textLower[nextIdx - 1])) {
-          found = nextIdx;
-          break;
-        }
-        probe = nextIdx + 1;
-      }
+  for (const word of splitFuzzyWords(text)) {
+    if (word.end - word.start < queryLower.length) continue;
+    /** @type {number[]} */
+    const indices = [];
+    let cursor = word.start;
+    for (let qi = 0; qi < queryLower.length; qi++) {
+      const found = textLower.indexOf(queryLower[qi], cursor);
+      if (found < 0 || found >= word.end) break;
+      indices.push(found);
+      cursor = found + 1;
     }
+    if (indices.length !== queryLower.length) continue;
 
-    indices.push(found);
-    cursor = found + 1;
+    const span = indices[indices.length - 1] - indices[0] + 1;
+    const density = queryLower.length / span;
+    if (density < 0.4) continue;
+
+    let consecutive = 0;
+    for (let i = 1; i < indices.length; i++) {
+      if (indices[i] === indices[i - 1] + 1) consecutive++;
+    }
+    const startsWord = indices[0] === word.start;
+    const score = Math.round(
+      30
+      + density * 14
+      + (consecutive / Math.max(1, queryLower.length - 1)) * 8
+      + (startsWord ? 6 : 0)
+    );
+    if (!best || score > best.score) {
+      best = {
+        score,
+        ranges: mergeHighlightRanges(indices.map(idx => ({start: idx, end: idx + 1})), text.length)
+      };
+    }
   }
-
-  const span = indices[indices.length - 1] - indices[0] + 1;
-  // Reject overly sparse matches where characters are far apart.
-  if (span > Math.max(queryLower.length * 4, queryLower.length + 12)) {
-    return null;
-  }
-
-  let consecutive = 0;
-  let boundaries = 0;
-  for (let i = 0; i < indices.length; i++) {
-    const idx = indices[i];
-    if (i > 0 && idx === indices[i - 1] + 1) consecutive++;
-    if (idx === 0 || !/[a-z0-9]/.test(textLower[idx - 1])) boundaries++;
-  }
-
-  const density = queryLower.length / span;
-  if (density < 0.28 && boundaries < Math.ceil(queryLower.length * 0.6)) {
-    return null;
-  }
-
-  const score = Math.round(
-    32
-    + density * 16
-    + (consecutive / Math.max(1, queryLower.length - 1)) * 10
-    + (boundaries / queryLower.length) * 8
-  );
-
-  const ranges = mergeHighlightRanges(
-    indices.map(idx => ({ start: idx, end: idx + 1 })),
-    text.length
-  );
-  return { score, ranges };
+  return best;
 }
 
 /**
@@ -806,7 +814,7 @@ function matchFuzzy(text, queryLower, allowLongProse) {
  * @param {string} text
  * @param {string} query
  * @param {{ allowFuzzy?: boolean; allowLongProseFuzzy?: boolean }} [options]
- * @returns {{ score: number; ranges: HighlightRange[] } | null}
+ * @returns {{ score: number; ranges: HighlightRange[]; fuzzy: boolean } | null}
  */
 export function matchFieldText(text, query, options = {}) {
   const cleanText = String(text || "");
@@ -820,7 +828,8 @@ export function matchFieldText(text, query, options = {}) {
   if (textLower === queryLower) {
     return {
       score: 100,
-      ranges: [{ start: 0, end: cleanText.length }]
+      ranges: [{ start: 0, end: cleanText.length }],
+      fuzzy: false
     };
   }
 
@@ -832,7 +841,8 @@ export function matchFieldText(text, query, options = {}) {
     const score = isPrefix ? 92 : (isWordBoundary ? 86 : 80);
     return {
       score,
-      ranges: [{ start: idx, end: idx + cleanQuery.length }]
+      ranges: [{ start: idx, end: idx + cleanQuery.length }],
+      fuzzy: false
     };
   }
 
@@ -855,7 +865,8 @@ export function matchFieldText(text, query, options = {}) {
       const end = posMap[compactIdx + compactQuery.length - 1] + 1;
       return {
         score: 84,
-        ranges: [{ start, end }]
+        ranges: [{ start, end }],
+        fuzzy: false
       };
     }
   }
@@ -863,12 +874,13 @@ export function matchFieldText(text, query, options = {}) {
   // 4. Built-in Chinese pinyin match.
   const pinyin = matchPinyin(cleanText, cleanQuery);
   if (pinyin) {
-    return { score: pinyin.score, ranges: pinyin.ranges };
+    return { score: pinyin.score, ranges: pinyin.ranges, fuzzy: false };
   }
 
   // 5. Fuzzy ordered subsequence match.
   if (options.allowFuzzy !== false) {
-    return matchFuzzy(cleanText, queryLower, options.allowLongProseFuzzy === true);
+    const fuzzy = matchFuzzy(cleanText, queryLower, options.allowLongProseFuzzy === true);
+    return fuzzy ? { ...fuzzy, fuzzy: true } : null;
   }
 
   return null;
@@ -883,6 +895,7 @@ export function createDefaultSettingsFilter() {
     scopes: [],
     modifiedOnly: false,
     starredOnly: false,
+    recentOnly: false,
     reloadOnly: false,
     menusOnly: false,
     playerVisibleOnly: false
@@ -902,6 +915,7 @@ export function normalizeSettingsFilter(partial) {
     scopes: [...new Set(validScopes)],
     modifiedOnly: partial?.modifiedOnly === true,
     starredOnly: partial?.starredOnly === true,
+    recentOnly: partial?.recentOnly === true,
     reloadOnly: partial?.reloadOnly === true,
     menusOnly: partial?.menusOnly === true,
     playerVisibleOnly: partial?.playerVisibleOnly === true
@@ -918,6 +932,7 @@ export function hasActiveSettingsFilter(filter) {
   return (filter.scopes?.length ?? 0) > 0
     || filter.modifiedOnly === true
     || filter.starredOnly === true
+    || filter.recentOnly === true
     || filter.reloadOnly === true
     || filter.menusOnly === true
     || filter.playerVisibleOnly === true;
@@ -936,6 +951,7 @@ export function matchesSettingsFilter(record, filter) {
   if (record.kind === "menu") {
     if (filter.scopes.length > 0) return false;
     if (filter.modifiedOnly) return false;
+    if (filter.recentOnly) return false;
     if (filter.reloadOnly) return false;
     return true;
   }
@@ -943,6 +959,7 @@ export function matchesSettingsFilter(record, filter) {
   if (filter.menusOnly) return false;
   if (filter.scopes.length > 0 && !filter.scopes.includes(record.scope)) return false;
   if (filter.modifiedOnly && !record.isModified) return false;
+  if (filter.recentOnly && !record.recentlyChanged) return false;
   if (filter.reloadOnly && !record.requiresReload) return false;
   return true;
 }
@@ -1138,9 +1155,10 @@ function fieldsForKeybinding(record) {
  * @param {readonly SearchableField[]} fields
  * @param {string} trimmedQuery
  * @param {readonly string[]} tokens
- * @returns {{ score: number; primarySource: SearchHitSource; hits: SearchHitAttribution[] } | null}
+ * @returns {{ score: number; primarySource: SearchHitSource; hits: SearchHitAttribution[]; tier: SearchMatchTier } | null}
  */
 function evaluateRecordFields(fields, trimmedQuery, tokens) {
+  let strong = false;
   /** @type {Map<string, SearchHitAttribution>} */
   const hitByFieldKey = new Map();
 
@@ -1172,6 +1190,7 @@ function evaluateRecordFields(fields, trimmedQuery, tokens) {
     const m = matchFieldText(field.text, trimmedQuery, { allowFuzzy: field.allowFuzzy });
     if (m) {
       fullPhraseMatched = true;
+      if (!m.fuzzy) strong = true;
       recordHit(field, m.score + (tokens.length > 1 ? 8 : 0), m.ranges);
     }
   }
@@ -1179,17 +1198,22 @@ function evaluateRecordFields(fields, trimmedQuery, tokens) {
   // For multi-token queries where the full phrase didn't match directly,
   // require every token to match at least one field (AND semantics).
   if (!fullPhraseMatched && tokens.length > 1) {
+    let everyTokenStrong = true;
     for (const token of tokens) {
       let tokenMatched = false;
+      let tokenStrong = false;
       for (const field of fields) {
         const m = matchFieldText(field.text, token, { allowFuzzy: field.allowFuzzy });
         if (m) {
           tokenMatched = true;
+          if (!m.fuzzy) tokenStrong = true;
           recordHit(field, m.score, m.ranges);
         }
       }
       if (!tokenMatched) return null;
+      if (!tokenStrong) everyTokenStrong = false;
     }
+    strong = everyTokenStrong;
   } else if (!fullPhraseMatched) {
     return null;
   }
@@ -1204,7 +1228,8 @@ function evaluateRecordFields(fields, trimmedQuery, tokens) {
   return {
     score: totalScore,
     primarySource: hits[0].source,
-    hits
+    hits,
+    tier: strong ? "strong" : "weak"
   };
 }
 
@@ -1222,12 +1247,8 @@ export function searchCatalog(catalog, options) {
   const rawQuery = String(options.query ?? "");
   const trimmedQuery = rawQuery.trim();
   const tokens = trimmedQuery ? trimmedQuery.split(/\s+/).filter(Boolean) : [];
-  const groupBy = options.groupBy === "domain" ? "domain" : "source";
   const settingsFilter = normalizeSettingsFilter(options.settingsFilter);
   const keybindingsFilter = normalizeKeybindingsFilter(options.keybindingsFilter);
-
-  /** @type {Map<string, string>} */
-  const domainLabelMap = new Map(catalog.domains.map(d => [d.id, d.label]));
 
   /** @type {SearchResultItem[]} */
   const matched = [];
@@ -1246,6 +1267,7 @@ export function searchCatalog(catalog, options) {
           sourceTitle: record.sourceTitle,
           domainId: record.domainId,
           score: 0,
+          tier: "strong",
           primarySource: record.kind === "menu" ? "menu" : "title",
           hits: [],
           record
@@ -1264,6 +1286,7 @@ export function searchCatalog(catalog, options) {
         sourceTitle: record.sourceTitle,
         domainId: record.domainId,
         score: evaluation.score,
+        tier: evaluation.tier,
         primarySource: evaluation.primarySource,
         hits: evaluation.hits,
         record
@@ -1281,6 +1304,7 @@ export function searchCatalog(catalog, options) {
           sourceTitle: record.sourceTitle,
           domainId: record.domainId,
           score: 0,
+          tier: "strong",
           primarySource: "title",
           hits: [],
           record
@@ -1299,6 +1323,7 @@ export function searchCatalog(catalog, options) {
         sourceTitle: record.sourceTitle,
         domainId: record.domainId,
         score: evaluation.score,
+        tier: evaluation.tier,
         primarySource: evaluation.primarySource,
         hits: evaluation.hits,
         record
@@ -1308,7 +1333,8 @@ export function searchCatalog(catalog, options) {
 
   if (trimmedQuery !== "") {
     matched.sort((a, b) =>
-      (b.score - a.score)
+      ((a.tier === b.tier ? 0 : (a.tier === "strong" ? -1 : 1)))
+      || (b.score - a.score)
       || a.sourceTitle.localeCompare(b.sourceTitle, catalog.locale)
       || a.id.localeCompare(b.id)
     );
@@ -1318,10 +1344,8 @@ export function searchCatalog(catalog, options) {
   /** @type {Map<string, SearchGroupDistribution>} */
   const distMap = new Map();
   for (const item of matched) {
-    const groupId = groupBy === "domain" ? item.domainId : item.namespace;
-    const label = groupBy === "domain"
-      ? (domainLabelMap.get(item.domainId) ?? item.domainId)
-      : item.sourceTitle;
+    const groupId = item.namespace;
+    const label = item.sourceTitle;
     const existing = distMap.get(groupId);
     if (existing) {
       existing.count++;

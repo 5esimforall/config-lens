@@ -556,7 +556,7 @@ function setupMockWorld({isGM = true, lang = "en", withSiblings = false} = {}) {
 
 const {ConfigLensApp, openConfigLens, getActiveConfigLensApp} = await import("../module/scripts/app.mjs");
 const {bootstrapConfigLens, interceptSettingsSidebar} = await import("../module/scripts/main.mjs");
-const {toFoundryKeybindings} = await import("../module/scripts/storage-adapter.mjs");
+const {normalizeUserPreferences, toFoundryKeybindings} = await import("../module/scripts/storage-adapter.mjs");
 
 function dispatchKey(key, code, opts = {}) {
   const ev = new KeyboardEvent("keydown", {
@@ -579,7 +579,7 @@ function dispatchKey(key, code, opts = {}) {
 
 test("direct setting editing -> dirty diff drawer -> Apply stays open + reload transparency + reset to default", async () => {
   setupMockWorld({isGM: true});
-  const app = await openConfigLens({mode: "settings", navView: "sources", moduleId: "combat-mod"});
+  const app = await openConfigLens({mode: "settings", moduleId: "combat-mod"});
 
   // Edit world boolean setting requiring reload (combat-mod.autoRoll)
   const autoRollInput = app.element.querySelector('input[data-setting-input="combat-mod.autoRoll"]');
@@ -636,7 +636,7 @@ test("direct setting editing -> dirty diff drawer -> Apply stays open + reload t
 
 test("submenu launch preserves Config Lens window and unsaved drafts", async () => {
   setupMockWorld({isGM: true});
-  const app = await openConfigLens({mode: "settings", navView: "sources", moduleId: "combat-mod"});
+  const app = await openConfigLens({mode: "settings", moduleId: "combat-mod"});
 
   const autoRollInput = app.element.querySelector('input[data-setting-input="combat-mod.autoRoll"]');
   autoRollInput.checked = true;
@@ -657,15 +657,19 @@ test("submenu launch preserves Config Lens window and unsaved drafts", async () 
 
 test("keybinding recording isolates Esc & Slash, enforces protected/reserved keys, shows conflicts, and resets via undefined", async () => {
   setupMockWorld({isGM: true});
-  const app = await openConfigLens({mode: "keybindings", navView: "sources", moduleId: "combat-mod"});
+  const app = await openConfigLens({mode: "keybindings", moduleId: "combat-mod"});
 
-  // Conflict execution order should highlight Ctrl+P shared by core.pause (#1 Priority) & combat-mod.quickPing (#2 Normal)
+  // Ctrl+P is shared by core.pause (priority, fires first) and combat-mod.quickPing (normal):
+  // the pre-empted row says who fires first, the winning row names who it beats.
   const kbRow = app.element.querySelector('[data-item-id="combat-mod.quickPing"]');
   assert.ok(kbRow.classList.contains("has-conflict"), "conflicted action should be flagged");
-  const conflictRanks = Array.from(kbRow.querySelectorAll(".cl-conflict-rank")).map(n => n.textContent);
-  assert.equal(conflictRanks.length, 2);
-  assert.ok(conflictRanks[0].includes("#1"));
-  assert.ok(conflictRanks[1].includes("#2"));
+  const note = kbRow.querySelector(".cl-conflict-note");
+  assert.ok(note?.textContent.includes("pre-empted by Pause Game"), `pre-empted note expected, got: ${note?.textContent}`);
+  assert.equal(kbRow.querySelectorAll(".cl-conflict-note").length, 1, "one note per conflicting combination");
+  const pauseNote = app.element.querySelector('[data-item-id="core.pause"] .cl-conflict-note');
+  assert.ok(pauseNote?.textContent.includes("fires before Quick Tactical Ping"));
+  assert.ok(app.element.querySelector('[data-item-id="core.pause"] .cl-badge--precedence'), "non-normal precedence is labelled");
+  assert.equal(kbRow.querySelector(".cl-badge--precedence"), null, "normal precedence is not labelled");
 
   // Start recording -> Esc must cancel recording ONLY, NOT close window!
   kbRow.querySelector('button[data-action="add-keybinding"]').click();
@@ -729,7 +733,7 @@ test("key-combo reverse lookup finds all bound actions ordered by precedence", a
 
 test("bilingual/pinyin search, Troubleshoot mode, and search-clear anchor preservation", async () => {
   setupMockWorld({isGM: true, lang: "cn"});
-  const app = await openConfigLens({mode: "settings", navView: "domains"});
+  const app = await openConfigLens({mode: "settings", arrangement: "domain"});
 
   // Search by pinyin "jincou" for "紧凑侧栏" (ui-mod.compactSidebar)
   const searchInput = app.element.querySelector(".cl-search input");
@@ -745,11 +749,16 @@ test("bilingual/pinyin search, Troubleshoot mode, and search-clear anchor preser
   assert.ok(tsText.includes("ui-mod.compactSidebar"), "troubleshoot mode must show namespace.key");
   assert.ok(tsText.includes("Compact Sidebar"), "troubleshoot mode must show original English fallback");
 
-  // Clear search -> preserves anchor by navigating to ui-mod in sources & highlighting the anchored row!
+  // Search filters the page in place: only the hit's section remains, and the outline counts hits.
+  assert.equal(app.element.querySelectorAll(".cl-main .cl-section").length, 1);
+  assert.equal(app.element.querySelector('.cl-outline__item[data-section-id="ui-mod"] .cl-outline__count')?.textContent, "1");
+  assert.equal(app.element.querySelector('.cl-outline__item[data-section-id="combat-mod"]')?.disabled, true, "sections without hits are dimmed");
+
+  // Clear search -> the full page returns in the same arrangement with the match anchored.
   app.element.querySelector('button[data-action="clear-search"]').click();
   assert.equal(app.getViewState().query, "");
-  assert.equal(app.getViewState().navView, "sources");
-  assert.equal(app.getViewState().selectedNavId, "ui-mod");
+  assert.equal(app.getViewState().arrangement, "domain", "clearing search never switches the arrangement");
+  assert.ok(app.element.querySelector('[data-item-id="combat-mod.autoRoll"]'), "the full page is restored");
   const anchored = app.element.querySelector('[data-item-id="ui-mod.compactSidebar"]');
   assert.ok(anchored?.classList.contains("is-anchor"), "anchored setting must remain highlighted after clearing search");
 
@@ -758,7 +767,7 @@ test("bilingual/pinyin search, Troubleshoot mode, and search-clear anchor preser
 
 test("strict GM vs Player permission boundaries in UI, snapshot import diff, and orphan cleanup", async () => {
   setupMockWorld({isGM: false});
-  const app = await openConfigLens({mode: "settings", navView: "domains"});
+  const app = await openConfigLens({mode: "settings", arrangement: "domain"});
 
   // Non-GM must NOT see World scope chip or Player Visible chip
   assert.equal(app.element.querySelector('[data-filter-scope="world"]'), null, "Player must not see World scope filter");
@@ -833,15 +842,30 @@ test("GM orphan cleanup removes only explicitly selected orphaned keys and never
   assert.ok(!text.includes("core.language"), "core keys must never be flagged as orphans");
   assert.ok(!text.includes("combat-mod.autoRoll"), "active registered keys must never be flagged as orphans");
 
-  // Explicitly select all orphans and confirm deletion
+  // Settings of a merely disabled module are kept apart in a collapsed section.
+  const dormant = orphanDrawer.querySelector('[data-role="orphan-dormant"]');
+  assert.ok(dormant?.textContent.includes("disabled-mod.oldMode"), "disabled-module settings sit in the kept section");
+  assert.equal(dormant.open, false, "kept section starts collapsed");
+
+  // Batch selection covers uninstalled modules only.
   orphanDrawer.querySelector('button[data-action="orphan-select-all"]').click();
   app.element.querySelector('button[data-action="delete-selected-orphans"]').click();
   await new Promise(r => setTimeout(r, 15));
 
   assert.equal(envState.confirmCalls.length, 1, "orphan deletion must require confirmation");
-  assert.deepEqual(envState.deletedWorldDocIds.sort(), ["doc-disabled-mod-1", "doc-orphan-world-1"]);
+  assert.deepEqual(envState.deletedWorldDocIds.sort(), ["doc-orphan-world-1"], "batch cleanup leaves disabled modules alone");
   assert.equal(clientStorage.getItem("retired-mod.legacyFlag"), null);
   assert.equal(clientStorage.getItem("core.language"), JSON.stringify("en"), "core storage must remain intact");
+
+  // A disabled module's setting is deleted only when ticked explicitly.
+  const dormantRow = Array.from(app.element.querySelectorAll('[data-role="orphan-dormant"] .cl-check-row'))
+    .find(row => row.textContent.includes("disabled-mod.oldMode"));
+  const dormantCb = dormantRow.querySelector('input[type="checkbox"]');
+  dormantCb.checked = true;
+  dormantCb.dispatchEvent(new Event("change", {bubbles: true}));
+  app.element.querySelector('button[data-action="delete-selected-orphans"]').click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual(envState.deletedWorldDocIds.sort(), ["doc-disabled-mod-1", "doc-orphan-world-1"]);
 
   await app.close({allowUnsaved: true});
 });
@@ -913,24 +937,50 @@ test("native sidebar interception, instant native toggles, footer fallback butto
   assert.equal(getActiveConfigLensApp(), null);
 });
 
-test("all 4 nav views, embedded module keybindings, mouse controls reference, recent rollback & restore points", async () => {
+test("one page with outline: arrangements, collapse, embedded keybindings, recent filter & rollback, restore points, mouse reference", async () => {
   setupMockWorld({isGM: true});
-  const app = await openConfigLens({mode: "settings", navView: "sources", moduleId: "combat-mod"});
+  const app = await openConfigLens({mode: "settings", arrangement: "source", moduleId: "combat-mod"});
 
-  // Embedded per-module keybindings collapsible section inside module view
-  const embeddedToggle = app.element.querySelector('button[data-action="toggle-module-keybindings"]');
-  assert.ok(embeddedToggle, "module with keybindings should show collapsible Module Keybindings section");
-  embeddedToggle.click();
-  assert.ok(app.element.querySelector('.cl-embedded-kb [data-item-id="combat-mod.quickPing"]'));
+  // Every visible source is a section on one page, and the outline lists the same sections in order.
+  const sectionIds = Array.from(app.element.querySelectorAll(".cl-main .cl-section")).map(n => n.dataset.sectionId);
+  assert.equal(sectionIds[0], "core");
+  assert.ok(sectionIds.includes("combat-mod") && sectionIds.includes("ui-mod"));
+  assert.ok(sectionIds.indexOf("combat-mod") < sectionIds.indexOf("ui-mod"), "modules follow title order");
+  const outlineIds = Array.from(app.element.querySelectorAll(".cl-outline__item")).map(n => n.dataset.sectionId);
+  assert.deepEqual(outlineIds, sectionIds);
 
-  // Switch across all 4 nav views cleanly
-  for (const navView of ["domains", "ecosystems", "sources", "favorites"]) {
-    app.element.querySelector(`button[data-nav-view="${navView}"]`).click();
-    assert.equal(app.getViewState().navView, navView);
+  // Submenus are entry rows at the top of their module's section.
+  const combat = app.element.querySelector('.cl-section[data-section-id="combat-mod"]');
+  const firstEntry = combat.querySelector(".cl-section__body > [data-item-id]");
+  assert.equal(firstEntry?.dataset.itemKind, "menu");
+  assert.equal(combat.querySelectorAll(".cl-menu-row button").length >= 1, true);
+
+  // Embedded per-module keybindings, collapsed by default.
+  assert.equal(combat.querySelector('.cl-embedded-kb [data-item-id="combat-mod.quickPing"]'), null);
+  combat.querySelector('button[data-action="toggle-module-keybindings"]').click();
+  assert.ok(app.element.querySelector('.cl-section[data-section-id="combat-mod"] .cl-embedded-kb [data-item-id="combat-mod.quickPing"]'));
+
+  // Domain arrangement: group headings; modules appear once; core parts are split by domain.
+  app.element.querySelector('button[data-arrangement="domain"]').click();
+  assert.equal(app.getViewState().arrangement, "domain");
+  assert.ok(app.element.querySelectorAll(".cl-group-heading").length > 0);
+  for (const ns of ["combat-mod", "ui-mod"]) {
+    assert.equal(app.element.querySelectorAll(`.cl-section[data-namespace="${ns}"]`).length, 1, `${ns} appears once`);
   }
+  assert.ok(Array.from(app.element.querySelectorAll('.cl-section[data-namespace="core"]')).every(n => n.dataset.sectionId.startsWith("core@")));
 
-  // Edit & apply a client setting so Recent Changes records it, then stage rollback from Favorites -> Recent
-  await openConfigLens({mode: "settings", navView: "sources", moduleId: "ui-mod"});
+  app.element.querySelector('button[data-arrangement="ecosystem"]').click();
+  assert.equal(app.getViewState().arrangement, "ecosystem");
+  app.element.querySelector('button[data-arrangement="source"]').click();
+
+  // Collapsing a section hides its rows and is remembered; revealing an entry expands it again.
+  app.element.querySelector('.cl-section[data-section-id="ui-mod"] button[data-action="toggle-section"]').click();
+  assert.equal(app.element.querySelector('[data-item-id="ui-mod.compactSidebar"]'), null);
+  assert.ok(game.settings.get("config-lens", "userPrefs")?.collapsedSections?.includes("settings:ui-mod"));
+  await openConfigLens({settingKey: "ui-mod.compactSidebar"});
+  assert.ok(app.element.querySelector('[data-item-id="ui-mod.compactSidebar"]'), "revealing an entry expands its section");
+
+  // Edit & apply a client setting, then find it with the Recent chip and stage a rollback from the review drawer.
   const compactCb = app.element.querySelector('input[data-setting-input="ui-mod.compactSidebar"]');
   compactCb.checked = true;
   compactCb.dispatchEvent(new Event("change", {bubbles: true}));
@@ -938,10 +988,14 @@ test("all 4 nav views, embedded module keybindings, mouse controls reference, re
   await new Promise(r => setTimeout(r, 15));
   assert.equal(game.settings.get("ui-mod", "compactSidebar"), true);
 
-  app.element.querySelector('button[data-nav-view="favorites"]').click();
-  app.element.querySelector('button[data-nav-id="recent"]').click();
-  const rbBtn = app.element.querySelector('button[data-action="rollback-recent"]');
-  assert.ok(rbBtn, "recent change rollback button should render");
+  app.element.querySelector('button[data-filter-flag="recentOnly"]').click();
+  const recentIds = Array.from(app.element.querySelectorAll(".cl-main [data-item-id]")).map(n => n.dataset.itemId);
+  assert.deepEqual(recentIds, ["ui-mod.compactSidebar"]);
+  app.element.querySelector('button[data-filter-flag="recentOnly"]').click();
+
+  app.element.querySelector('button[data-action="toggle-plan-drawer"]').click();
+  const rbBtn = app.element.querySelector('section[data-drawer="plan"] button[data-action="rollback-recent"]');
+  assert.ok(rbBtn, "recent change rollback lives in the review drawer");
   rbBtn.click();
   assert.equal(app.getChangePlanSummary().totalCount, 1);
   app.element.querySelector('button[data-action="discard-plan"]').click();
@@ -962,6 +1016,70 @@ test("all 4 nav views, embedded module keybindings, mouse controls reference, re
   app.element.querySelector('button[data-action="open-mouse-drawer"]').click();
   const mouseDrawer = app.element.querySelector('section[data-drawer="mouse"]');
   assert.ok(mouseDrawer && mouseDrawer.querySelectorAll(".cl-mouse-card").length > 0, "mouse reference drawer should list readonly controls");
+
+  await app.close({allowUnsaved: true});
+});
+
+test("edits refresh only their row, modified flags follow drafts, and secondary actions stay out of the way", async () => {
+  setupMockWorld({isGM: true});
+  const app = await openConfigLens({mode: "settings", arrangement: "source"});
+
+  const row = app.element.querySelector('[data-item-id="ui-mod.compactSidebar"]');
+  const otherRow = app.element.querySelector('[data-item-id="combat-mod.autoRoll"]');
+  assert.equal(row.querySelector('button[data-action="reset-setting-default"]'), null, "restore default appears only when modified");
+  assert.ok(row.querySelector(".cl-row__quiet button[data-action='toggle-star']"));
+  assert.ok(row.querySelector(".cl-row__quiet button[data-action='copy-key']"));
+
+  const cb = row.querySelector('input[data-setting-input="ui-mod.compactSidebar"]');
+  cb.checked = true;
+  cb.dispatchEvent(new Event("change", {bubbles: true}));
+
+  const edited = app.element.querySelector('[data-item-id="ui-mod.compactSidebar"]');
+  assert.notEqual(edited, row, "the edited row is rebuilt");
+  assert.equal(app.element.querySelector('[data-item-id="combat-mod.autoRoll"]'), otherRow, "other rows stay untouched");
+  assert.ok(edited.classList.contains("is-dirty"));
+  assert.ok(edited.querySelector('button[data-action="reset-setting-default"]'), "restore default appears once the draft differs");
+  assert.match(app.element.querySelector('.cl-section[data-section-id="ui-mod"] .cl-section__meta')?.textContent ?? "", /1 modified/);
+  assert.ok(app.element.querySelector('.cl-outline__item[data-section-id="ui-mod"] .cl-outline__dot--modified'));
+
+  // The Unsaved badge undoes the draft.
+  edited.querySelector('button[data-action="revert-setting-draft"]').click();
+  assert.equal(app.getChangePlanSummary().totalCount, 0);
+  const reverted = app.element.querySelector('[data-item-id="ui-mod.compactSidebar"]');
+  assert.equal(reverted.classList.contains("is-dirty"), false);
+  assert.equal(app.element.querySelector('.cl-outline__item[data-section-id="ui-mod"] .cl-outline__dot--modified'), null);
+
+  // Stars update in place and stay visible without hover.
+  reverted.querySelector('button[data-action="toggle-star"]').click();
+  const starred = app.element.querySelector('[data-item-id="ui-mod.compactSidebar"] .cl-star-btn');
+  assert.ok(starred.classList.contains("is-starred"));
+  assert.ok(game.settings.get("config-lens", "userPrefs")?.starredSettings.includes("ui-mod.compactSidebar"));
+
+  // Filter chips persist with the window state and scroll the page to the top.
+  app.element.querySelector('button[data-filter-flag="starredOnly"]').click();
+  assert.deepEqual(Array.from(app.element.querySelectorAll(".cl-main [data-item-id]")).map(n => n.dataset.itemId), ["ui-mod.compactSidebar"]);
+  assert.equal(game.settings.get("config-lens", "userPrefs")?.lastFilters.settings.starredOnly, true);
+  app.element.querySelector('button[data-action="reset-filters"]').click();
+
+  await app.close({allowUnsaved: true});
+});
+
+test("conflicts-only chip shows each conflicting combination once in firing order", async () => {
+  setupMockWorld({isGM: true});
+  const app = await openConfigLens({mode: "keybindings"});
+  app.element.querySelector('button[data-filter-flag="conflictsOnly"]').click();
+
+  const lines = Array.from(app.element.querySelectorAll(".cl-conflict-overview .cl-conflict-line"));
+  assert.equal(lines.length, 1, "Ctrl+P conflict listed once");
+  const order = Array.from(lines[0].querySelectorAll(".cl-conflict-line__action")).map(n => n.textContent);
+  assert.deepEqual(order, ["#1Pause Game", "#2Quick Tactical Ping"]);
+  const visibleRows = Array.from(app.element.querySelectorAll(".cl-main .cl-kb-row")).map(n => n.dataset.itemId).sort();
+  assert.deepEqual(visibleRows, ["combat-mod.quickPing", "core.pause"]);
+
+  // Jumping from the overview leaves the filter, reveals the row, and anchors it.
+  lines[0].querySelectorAll(".cl-conflict-line__action")[1].click();
+  const target = app.element.querySelector('[data-item-id="combat-mod.quickPing"]');
+  assert.ok(target?.classList.contains("is-anchor"));
 
   await app.close({allowUnsaved: true});
 });
@@ -1043,11 +1161,11 @@ test("regressions: Foundry-prefixed menu.key, custom group create/rename/delete,
     default: false
   });
 
-  // Wire DialogV2.prompt mock for custom group create & rename
-  let nextPromptReply = "Session Prep";
+  // Wire DialogV2.prompt mock for the domain dialog and custom group rename
+  let nextPromptReply = {domain: "", newGroup: "Session Prep"};
   foundry.applications.api.DialogV2.prompt = async () => nextPromptReply;
 
-  const app = await openConfigLens({mode: "settings", navView: "sources", moduleId: "core"});
+  const app = await openConfigLens({mode: "settings", moduleId: "core"});
 
   // 1a. Submenu must have id="core.uiConfigMenu" (not "core.core.uiConfigMenu") and open cleanly
   assert.equal(app.element.querySelector('[data-item-id="core.core.uiConfigMenu"]'), null, "must not double-prefix menu key");
@@ -1056,36 +1174,43 @@ test("regressions: Foundry-prefixed menu.key, custom group create/rename/delete,
   uiMenuCard.querySelector('button[data-action="open-submenu"]').click();
   assert.equal(envState.submenuOpened.length, 1, "prefixed Foundry submenu must open cleanly");
 
-  // 2. Custom domain group create -> immediately selected -> rename -> delete
-  app.element.querySelector('button[data-nav-view="domains"]').click();
-  app.element.querySelector('button[data-action="create-custom-group"]').click();
+  // 2. Domain arrangement: move a module into a new custom group, rename it, delete it
+  app.element.querySelector('button[data-arrangement="domain"]').click();
+  app.element.querySelector('.cl-section[data-section-id="ui-mod"] button[data-action="move-module-domain"]').click();
   await new Promise(r => setTimeout(r, 15));
-  const createdId = app.getViewState().selectedNavId;
-  assert.ok(createdId?.startsWith("custom:"), `created custom group id must use custom: prefix (got ${createdId})`);
-  assert.equal(app.element.querySelector(".cl-view-header__title")?.textContent, "Session Prep");
+  const groupOf = sectionId => {
+    let node = app.element.querySelector(`.cl-section[data-section-id="${sectionId}"]`)?.previousElementSibling;
+    while (node && !node.classList.contains("cl-group-heading")) node = node.previousElementSibling;
+    return node;
+  };
+  const created = groupOf("ui-mod");
+  const createdId = created?.dataset.groupId;
+  assert.ok(createdId?.startsWith("custom:"), `module must move into the new custom group (got ${createdId})`);
+  assert.ok(created.textContent.includes("Session Prep"));
+  assert.equal(game.settings.get("config-lens", "userPrefs")?.moduleDomains["ui-mod"], createdId);
 
   nextPromptReply = "Combat Prep";
-  app.element.querySelector('button[data-action="rename-custom-group"]').click();
+  created.querySelector('button[data-action="rename-custom-group"]').click();
   await new Promise(r => setTimeout(r, 15));
-  assert.equal(app.element.querySelector(".cl-view-header__title")?.textContent, "Combat Prep");
+  assert.ok(groupOf("ui-mod")?.textContent.includes("Combat Prep"));
 
-  app.element.querySelector('button[data-action="delete-custom-group"]').click();
+  groupOf("ui-mod").querySelector('button[data-action="delete-custom-group"]').click();
   await new Promise(r => setTimeout(r, 15));
-  assert.equal(app.element.querySelector(`button[data-nav-id="${createdId}"]`), null, "deleted custom group must disappear from rail");
+  assert.equal(app.element.querySelector(`.cl-group-heading[data-group-id="${createdId}"]`), null, "deleted custom group disappears");
+  assert.equal(groupOf("ui-mod")?.dataset.groupId.startsWith("custom:"), false, "its module returns to an inferred domain");
+  assert.equal(game.settings.get("config-lens", "userPrefs")?.moduleDomains["ui-mod"], undefined);
 
   // 3. Individual lib:* ecosystem group keeps module title instead of generic Shared Libraries
-  app.element.querySelector('button[data-nav-view="ecosystems"]').click();
-  const libBtn = app.element.querySelector('button[data-nav-id="eco:lib:lib-shared"]');
-  assert.ok(libBtn, "lib:lib-shared ecosystem group should exist");
-  assert.equal(libBtn.querySelector(".cl-nav-item__label")?.textContent, "Lib Shared Core");
+  app.element.querySelector('button[data-arrangement="ecosystem"]').click();
+  const libHeading = app.element.querySelector('.cl-group-heading[data-group-id="eco:lib:lib-shared"]');
+  assert.ok(libHeading, "lib:lib-shared ecosystem group should exist");
+  assert.ok(libHeading.textContent.includes("Lib Shared Core"));
 
-  // 4. Favorites & Status conflicts bucket shows only 1 conflict pill (no duplicate gray count pill)
+  // 4. Keybindings outline marks the conflicting module with one dot and one count
   app.element.querySelector('button[data-action="switch-mode"][data-mode="keybindings"]').click();
-  app.element.querySelector('button[data-nav-view="favorites"]').click();
-  const conflictsNav = app.element.querySelector('button[data-nav-id="conflicts"]');
-  assert.ok(conflictsNav);
-  assert.equal(conflictsNav.querySelectorAll(".cl-pill-count").length, 1, "conflicts bucket must render only a single conflict pill");
-  assert.ok(conflictsNav.querySelector(".cl-pill-count--conflict"));
+  const combatOutline = app.element.querySelector('.cl-outline__item[data-section-id="combat-mod"]');
+  assert.ok(combatOutline?.querySelector(".cl-outline__dot--conflict"));
+  assert.equal(combatOutline.querySelectorAll(".cl-outline__count").length, 1);
 
   // 5. Search matched-snippet strip shows highlighted evidence for non-inline hit (key / english) with Troubleshoot OFF
   app.element.querySelector('button[data-action="switch-mode"][data-mode="settings"]').click();
@@ -1133,4 +1258,28 @@ test("regressions: Foundry-prefixed menu.key, custom group create/rename/delete,
 
   delete foundry.applications.api.DialogV2.prompt;
   await app.close({allowUnsaved: true});
+});
+
+test("preferences saved by the old four-view layout normalize to the single-page shape", () => {
+  const prefs = normalizeUserPreferences({
+    starredSettings: ["core.maxFPS"],
+    customGroups: [{id: "session", name: "Session Prep", itemIds: ["core.maxFPS"]}, {id: "", name: "Broken"}],
+    lastMode: "keybindings",
+    lastNavView: "favorites",
+    lastSelection: {settings: "domains", keybindings: "conflicts"},
+    collapsedGroups: ["eco:midi-qol"],
+    lastAnchor: {kind: "source", id: "core"},
+    moduleDomains: {"ui-mod": "audio-visuals", "bad": 3},
+    lastFilters: {settings: {modifiedOnly: true, scopes: ["world", "bogus"]}}
+  });
+  assert.deepEqual(prefs.customGroups, [{id: "custom:session", name: "Session Prep"}], "groups keep id and name only");
+  assert.deepEqual(prefs.moduleDomains, {"ui-mod": "audio-visuals"});
+  assert.equal(prefs.lastMode, "keybindings");
+  assert.equal(prefs.lastArrangement, "source", "old nav views map to the default arrangement");
+  assert.deepEqual(prefs.collapsedSections, []);
+  assert.deepEqual(prefs.lastAnchors, {settings: null, keybindings: null});
+  assert.equal(prefs.lastFilters.settings.modifiedOnly, true);
+  assert.deepEqual(prefs.lastFilters.settings.scopes, ["world"]);
+  assert.equal(prefs.lastFilters.keybindings.conflictsOnly, false);
+  assert.equal("lastNavView" in prefs || "lastSelection" in prefs || "collapsedGroups" in prefs, false);
 });

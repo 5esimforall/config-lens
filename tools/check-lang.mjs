@@ -17,7 +17,7 @@ const DYNAMIC_PREFIXES = {
     "permissions-system",
     "other",
   ],
-  "CONFIGLENS.Bucket.": ["starred", "modified", "recent", "reload", "conflicts"],
+  "CONFIGLENS.Arrangement.": ["source", "domain", "ecosystem", "sourceHint", "domainHint", "ecosystemHint"],
   "CONFIGLENS.HitSource.": ["title", "hint", "choice", "module", "key", "english", "menu", "binding"],
   "CONFIGLENS.Scope.": ["world", "user", "client"],
   "CONFIGLENS.ScopeHint.": ["world", "user", "client"],

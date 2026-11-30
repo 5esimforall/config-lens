@@ -8,11 +8,11 @@
  * Zero Foundry runtime globals are required at import time.
  */
 
+import {areSettingValuesEquivalent} from "./catalog.mjs";
 import {
   areKeybindingListsEqual,
   createChangePlan,
   deepClone,
-  deepEqual,
   formatKeybindingList,
   formatSettingValue,
   normalizeKeybindingCombos,
@@ -775,7 +775,7 @@ export function buildSnapshotDiffPreview(snapshot, catalog, options = {}) {
     }
 
     const coerced = validation.value;
-    const isSame = deepEqual(coerced, liveRecord.currentValue);
+    const isSame = areSettingValuesEquivalent(coerced, liveRecord.currentValue, liveRecord);
     entries.push({
       id,
       kind: "setting",

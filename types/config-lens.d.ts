@@ -6,7 +6,7 @@
 
 export type WorkbenchMode = "settings" | "keybindings";
 
-export type NavView = "domains" | "ecosystems" | "sources" | "favorites";
+export type PageArrangement = "source" | "domain" | "ecosystem";
 
 export type SettingScope = "world" | "user" | "client";
 
@@ -48,8 +48,6 @@ export type SearchHitSource =
   | "english"
   | "menu"
   | "binding";
-
-export type StatusBucketId = "starred" | "modified" | "recent" | "reload" | "conflicts";
 
 export type WorkbenchDrawer = "none" | "plan" | "snapshots" | "orphans" | "mouse";
 
@@ -205,8 +203,8 @@ export interface SettingRecord {
   isModified: boolean;
   requiresReload: boolean;
   domainId: BuiltinDomainId;
-  customGroupIds: string[];
   starred: boolean;
+  recentlyChanged: boolean;
   nullable: boolean;
   integer: boolean;
 }
@@ -228,7 +226,6 @@ export interface MenuRecord {
   restricted: boolean;
   playerVisible: boolean;
   domainId: BuiltinDomainId;
-  customGroupIds: string[];
   starred: boolean;
 }
 
@@ -260,7 +257,6 @@ export interface KeybindingRecord {
   conflictKeys: string[];
   hasConflict: boolean;
   domainId: BuiltinDomainId;
-  customGroupIds: string[];
   starred: boolean;
 }
 
@@ -318,20 +314,6 @@ export interface SourceDirectoryEntry {
   recommends: string[];
 }
 
-export interface DomainNavGroup {
-  id: string;
-  labelKey: string | null;
-  label: string;
-  icon: string;
-  isCustom: boolean;
-  settingIds: string[];
-  menuIds: string[];
-  keybindingIds: string[];
-  modifiedSettingCount: number;
-  modifiedKeybindingCount: number;
-  conflictCount: number;
-}
-
 export interface EcosystemMemberNode {
   id: string;
   title: string;
@@ -359,15 +341,6 @@ export interface EcosystemNavGroup {
   conflictCount: number;
 }
 
-export interface FavoritesNavBucket {
-  id: StatusBucketId;
-  mode: WorkbenchMode | "both";
-  labelKey: string;
-  icon: string;
-  itemIds: string[];
-  count: number;
-}
-
 export interface ConfigCatalog {
   isGM: boolean;
   locale: string;
@@ -382,14 +355,53 @@ export interface ConfigCatalog {
   mouseActions: MouseActionRecord[];
   sources: Map<string, SourceDirectoryEntry>;
   sourcesList: SourceDirectoryEntry[];
-  domains: DomainNavGroup[];
   ecosystems: EcosystemNavGroup[];
-  favoritesBuckets: {
-    settings: FavoritesNavBucket[];
-    keybindings: FavoritesNavBucket[];
-  };
   conflicts: Map<string, KeybindingConflictGroup>;
   comboIndex: Map<string, KeybindingConflictGroup>;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Page Outline                                                              */
+/* -------------------------------------------------------------------------- */
+
+export interface PageSection {
+  /** Unique within an outline: the namespace, or `namespace@domain` for split core/system parts. */
+  id: string;
+  namespace: string;
+  sourceKind: SourceKind;
+  title: string;
+  version: string;
+  groupId: string;
+  /** Nesting depth in the ecosystem arrangement. */
+  depth: number;
+  /** Domain this part covers when core or the system is split across domains. */
+  domainPart: string | null;
+  settingIds: string[];
+  menuIds: string[];
+  keybindingIds: string[];
+}
+
+export interface PageGroup {
+  id: string;
+  kind: "all" | "domain" | "custom" | "ecosystem";
+  labelKey: string | null;
+  label: string;
+  icon: string;
+  sectionIds: string[];
+}
+
+export interface PageOutline {
+  mode: WorkbenchMode;
+  arrangement: PageArrangement;
+  groups: PageGroup[];
+  sections: PageSection[];
+}
+
+export interface PageOutlineOptions {
+  mode: WorkbenchMode;
+  arrangement: PageArrangement;
+  moduleDomains?: Readonly<Record<string, string>> | null;
+  customGroups?: readonly CustomDomainGroup[] | null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -400,6 +412,7 @@ export interface SettingsFilterState {
   scopes: SettingScope[];
   modifiedOnly: boolean;
   starredOnly: boolean;
+  recentOnly: boolean;
   reloadOnly: boolean;
   menusOnly: boolean;
   playerVisibleOnly: boolean;
@@ -425,6 +438,12 @@ export interface SearchHitAttribution {
   score: number;
 }
 
+/**
+ * `strong`: exact, prefix, substring, word-start, or pinyin hit.
+ * `weak`: only in-word fuzzy hits; shown after strong results.
+ */
+export type SearchMatchTier = "strong" | "weak";
+
 export interface SearchResultItem {
   kind: "setting" | "menu" | "keybinding";
   id: string;
@@ -432,6 +451,7 @@ export interface SearchResultItem {
   sourceTitle: string;
   domainId: string;
   score: number;
+  tier: SearchMatchTier;
   primarySource: SearchHitSource;
   hits: SearchHitAttribution[];
   record: SettingRecord | MenuRecord | KeybindingRecord;
@@ -448,7 +468,6 @@ export interface SearchQueryOptions {
   query: string;
   settingsFilter?: Partial<SettingsFilterState>;
   keybindingsFilter?: Partial<KeybindingsFilterState>;
-  groupBy?: "source" | "domain";
   limit?: number;
 }
 
@@ -737,11 +756,10 @@ export interface OrphanCleanupPlan {
 export interface CustomDomainGroup {
   id: string;
   name: string;
-  itemIds: string[];
 }
 
 export interface WorkbenchAnchor {
-  kind: "setting" | "menu" | "keybinding" | "source" | "domain";
+  kind: "setting" | "menu" | "keybinding";
   id: string;
   namespace?: string;
 }
@@ -757,35 +775,45 @@ export interface UserPreferences {
   starredSettings: string[];
   starredMenus: string[];
   starredKeybindings: string[];
+  /** User-defined domain groups that modules can join in the domain arrangement. */
   customGroups: CustomDomainGroup[];
+  /** Module id -> builtin domain id or `custom:` group id. */
+  moduleDomains: Record<string, string>;
   lastMode: WorkbenchMode;
-  lastNavView: NavView;
-  lastSelection: {
-    settings: string | null;
-    keybindings: string | null;
+  lastArrangement: PageArrangement;
+  /** Collapsed section keys, formatted `mode:sectionId`. */
+  collapsedSections: string[];
+  /** Entry at the top of the page when each mode was last left. */
+  lastAnchors: Record<WorkbenchMode, WorkbenchAnchor | null>;
+  lastFilters: {
+    settings: SettingsFilterState;
+    keybindings: KeybindingsFilterState;
   };
-  collapsedGroups: string[];
-  lastAnchor: WorkbenchAnchor | null;
   troubleshootMode: boolean;
 }
 
 export interface WorkbenchViewState {
   mode: WorkbenchMode;
-  navView: NavView;
-  selectedNavId: string | null;
+  arrangement: PageArrangement;
   query: string;
   keyCaptureSearch: boolean;
   capturedSearchCombo: KeybindingCombo | null;
+  /** Index into the page-ordered list of visible search matches. */
   activeMatchIndex: number;
+  showWeakMatches: boolean;
   anchor: WorkbenchAnchor | null;
+  /** Section whose header is at the top of the scrolled page. */
+  activeSectionId: string | null;
   troubleshootMode: boolean;
   settingsFilter: SettingsFilterState;
   keybindingsFilter: KeybindingsFilterState;
-  collapsedGroupIds: Set<string>;
+  /** Collapsed section keys, formatted `mode:sectionId`. */
+  collapsedSections: Set<string>;
+  /** Settings-mode sections whose embedded keybinding block is open. */
+  expandedKeybindingSections: Set<string>;
   expandedHintIds: Set<string>;
   drawerOpen: WorkbenchDrawer;
   recordingTarget: { actionId: string; bindingIndex: number | null } | null;
-  moduleKeybindingsExpanded: boolean;
 }
 
 export interface ApplyChangePlanResult {
@@ -808,7 +836,7 @@ export interface OrphanCleanupResult {
 
 export interface ConfigLensOpenOptions {
   mode?: WorkbenchMode;
-  navView?: NavView;
+  arrangement?: PageArrangement;
   moduleId?: string;
   domainId?: string;
   settingKey?: string;

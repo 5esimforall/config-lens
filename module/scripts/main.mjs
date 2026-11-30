@@ -109,27 +109,10 @@ export function createPublicApi(opener = openConfigLens) {
     open: options => opener(options),
     openSettings: options => opener({...options, mode: "settings"}),
     openKeybindings: options => opener({...options, mode: "keybindings"}),
-    focusSetting: fullKey => {
-      const namespace = String(fullKey).split(".")[0] ?? "";
-      return opener({
-        mode: "settings",
-        navView: "sources",
-        moduleId: namespace || undefined,
-        settingKey: String(fullKey)
-      });
-    },
-    focusKeybinding: actionId => {
-      const namespace = String(actionId).split(".")[0] ?? "";
-      return opener({
-        mode: "keybindings",
-        navView: "sources",
-        moduleId: namespace || undefined,
-        actionId: String(actionId)
-      });
-    },
+    focusSetting: fullKey => opener({mode: "settings", settingKey: String(fullKey)}),
+    focusKeybinding: actionId => opener({mode: "keybindings", actionId: String(actionId)}),
     focusModule: (moduleId, mode = "settings") => opener({
       mode,
-      navView: "sources",
       moduleId: String(moduleId)
     }),
     openNativeSettings: () => openNativeSettings(),

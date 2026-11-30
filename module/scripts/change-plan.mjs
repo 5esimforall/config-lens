@@ -7,6 +7,8 @@
  * Zero Foundry runtime globals are required at import time.
  */
 
+import {areSettingValuesEquivalent, canonicalizeSettingValue} from "./catalog.mjs";
+
 /**
  * @typedef {import('../../types/config-lens.d.ts').ChangeKind} ChangeKind
  * @typedef {import('../../types/config-lens.d.ts').SettingScope} SettingScope
@@ -138,7 +140,10 @@ const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F
 /* -------------------------------------------------------------------------- */
 
 /**
- * Safe recursive deep clone for plain JSON-compatible values and Dates.
+ * Safe recursive deep clone for setting values: plain objects, arrays, Dates,
+ * Sets, and Maps are copied; other class instances (for example Foundry
+ * `Color`, which extends `Number`, or data models) are returned as-is so
+ * their prototype and meaning survive.
  * @template T
  * @param {T} value
  * @returns {T}
@@ -146,6 +151,15 @@ const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F
 export function deepClone(value) {
   if (value === null || typeof value !== "object") return value;
   if (value instanceof Date) return /** @type {T} */ (new Date(value.getTime()));
+  const proto = Object.getPrototypeOf(value);
+  const isPlain = proto === Object.prototype || proto === null;
+  if (!isPlain && !Array.isArray(value) && !(value instanceof Set) && !(value instanceof Map)) return value;
+  if (value instanceof Set) {
+    return /** @type {T} */ (new Set([...value].map((item) => deepClone(item))));
+  }
+  if (value instanceof Map) {
+    return /** @type {T} */ (new Map([...value.entries()].map(([k, v]) => [k, deepClone(v)])));
+  }
   if (Array.isArray(value)) {
     return /** @type {T} */ (value.map((item) => deepClone(item)));
   }
@@ -366,7 +380,7 @@ export function formatSettingValue(value, setting = null) {
     return value.length === 0 ? '""' : truncateText(value);
   }
   try {
-    return truncateText(JSON.stringify(value));
+    return truncateText(JSON.stringify(canonicalizeSettingValue(value, setting?.controlKind ?? "unknown")));
   } catch {
     return String(value);
   }
@@ -974,7 +988,7 @@ export function stageSettingChange(plan, setting, rawNextValue, options = {}) {
   const nextPlan = cloneChangePlan(plan);
   const hadDraft = nextPlan.settings.has(setting.id);
 
-  if (deepEqual(nextValue, setting.currentValue)) {
+  if (areSettingValuesEquivalent(nextValue, setting.currentValue, setting)) {
     nextPlan.settings.delete(setting.id);
     return { plan: nextPlan, validation, staged: false, pruned: hadDraft };
   }
@@ -992,7 +1006,7 @@ export function stageSettingChange(plan, setting, rawNextValue, options = {}) {
     beforeValue: deepClone(setting.currentValue),
     afterValue: deepClone(nextValue),
     defaultValue: deepClone(setting.defaultValue),
-    isResetToDefault: deepEqual(nextValue, setting.defaultValue),
+    isResetToDefault: areSettingValuesEquivalent(nextValue, setting.defaultValue, setting),
     beforeDisplay: formatSettingValue(setting.currentValue, setting),
     afterDisplay: formatSettingValue(nextValue, setting)
   };
@@ -1147,7 +1161,7 @@ export function reconcileChangePlan(plan, catalog) {
   for (const [id, entry] of plan.settings.entries()) {
     const live = catalog.settings.get(id);
     if (!live || live.editable === false) continue;
-    if (deepEqual(entry.afterValue, live.currentValue)) continue;
+    if (areSettingValuesEquivalent(entry.afterValue, live.currentValue, live)) continue;
     nextPlan.settings.set(id, {
       ...deepClone(entry),
       name: live.name,
@@ -1156,7 +1170,7 @@ export function reconcileChangePlan(plan, catalog) {
       requiresReload: Boolean(live.requiresReload),
       beforeValue: deepClone(live.currentValue),
       defaultValue: deepClone(live.defaultValue),
-      isResetToDefault: deepEqual(entry.afterValue, live.defaultValue),
+      isResetToDefault: areSettingValuesEquivalent(entry.afterValue, live.defaultValue, live),
       beforeDisplay: formatSettingValue(live.currentValue, live),
       afterDisplay: formatSettingValue(entry.afterValue, live)
     });

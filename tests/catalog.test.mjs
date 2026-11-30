@@ -5,7 +5,9 @@ import {
   BUILTIN_DOMAINS,
   KEYBINDING_PRECEDENCE,
   areKeybindingsEqual,
+  areSettingValuesEquivalent,
   buildConfigCatalog,
+  canonicalizeSettingValue,
   classifyFunctionalDomain,
   compareKeybindingExecutionOrder,
   deepEqual,
@@ -16,6 +18,7 @@ import {
   getPrecedenceLabel,
   inferSettingControl,
   normalizeKeybindingCombo,
+  normalizeColorValue,
   normalizeKeybindingList,
   normalizeModifier,
   normalizeModifiers
@@ -605,26 +608,11 @@ test("keybinding conflict detector sorts by precedence then order and respects p
   );
 });
 
-test("4 navigation views: domains + custom groups, ecosystems + shared library separation, favorites/status", () => {
+test("ecosystems separate shared libraries, and records carry starred and recently-changed flags", () => {
   const gmCatalog = buildConfigCatalog(createRichCatalogInput(true));
   const playerCatalog = buildConfigCatalog(createRichCatalogInput(false));
 
-  // 1. Functional Domains + Custom Groups
-  const customGm = gmCatalog.domains.find(d => d.id === "custom:session-prep");
-  assert.ok(customGm);
-  assert.equal(customGm.isCustom, true);
-  assert.deepEqual(customGm.settingIds, ["core.maxFPS", "world-only-mod.secretRule"]);
-  assert.deepEqual(customGm.menuIds, ["dice-so-nice.appearance"]);
-  assert.deepEqual(customGm.keybindingIds, ["core.target", "core.pause"]);
-  assert.ok(gmCatalog.settings.get("core.maxFPS")?.customGroupIds.includes("custom:session-prep"));
-
-  // Custom group for player strips world settings & restricted keybindings.
-  const customPlayer = playerCatalog.domains.find(d => d.id === "custom:session-prep");
-  assert.ok(customPlayer);
-  assert.deepEqual(customPlayer.settingIds, ["core.maxFPS"]);
-  assert.deepEqual(customPlayer.keybindingIds, ["core.target"]);
-
-  // 2. Module Ecosystems: shared lib-wrapper separated; midi-qol & tah stay distinct ecosystems!
+  // Module Ecosystems: shared lib-wrapper separated; midi-qol & tah stay distinct ecosystems.
   const ecoKinds = new Map(gmCatalog.ecosystems.map(g => [g.id, g]));
   assert.ok(ecoKinds.has("eco:core-system"));
   assert.equal(ecoKinds.get("eco:core-system")?.kind, "core-system");
@@ -643,7 +631,6 @@ test("4 navigation views: domains + custom groups, ecosystems + shared library s
 
   const tahEco = ecoKinds.get("eco:token-action-hud");
   assert.ok(tahEco);
-  assert.equal(tahEco.kind, "ecosystem");
   assert.deepEqual(
     tahEco.members.map(m => [m.id, m.depth, m.parentId]),
     [
@@ -659,31 +646,78 @@ test("4 navigation views: domains + custom groups, ecosystems + shared library s
 
   const standaloneGroup = ecoKinds.get("eco:standalone");
   assert.ok(standaloneGroup);
-  assert.equal(standaloneGroup.kind, "standalone");
   assert.ok(standaloneGroup.members.some(m => m.id === "standalone-notes"));
   assert.equal(standaloneGroup.members.some(m => m.id === "empty-shell"), false);
 
-  // 4. Favorites & Status buckets
-  const gmSettingsBuckets = new Map(gmCatalog.favoritesBuckets.settings.map(b => [b.id, b]));
-  assert.deepEqual(gmSettingsBuckets.get("starred")?.itemIds, [
-    "core.maxFPS",
-    "world-only-mod.secretRule",
-    "dice-so-nice.appearance"
-  ]);
-  assert.deepEqual(gmSettingsBuckets.get("recent")?.itemIds, [
-    "world-only-mod.secretRule",
-    "core.maxFPS"
-  ]);
-  assert.ok(gmSettingsBuckets.get("reload")?.itemIds.includes("midi-qol.autoRollAttack"));
-  assert.ok(gmSettingsBuckets.get("modified")?.itemIds.includes("core.maxFPS"));
+  // Starred and recently-changed flags drive the status filter chips.
+  assert.equal(gmCatalog.settings.get("core.maxFPS")?.starred, true);
+  assert.equal(gmCatalog.menus.get("dice-so-nice.appearance")?.starred, true);
+  assert.equal(gmCatalog.keybindings.get("core.target")?.starred, true);
+  assert.equal(gmCatalog.settings.get("core.maxFPS")?.recentlyChanged, true);
+  assert.equal(gmCatalog.settings.get("world-only-mod.secretRule")?.recentlyChanged, true);
+  assert.equal(gmCatalog.settings.get("midi-qol.autoRollAttack")?.recentlyChanged, false);
+  assert.equal(playerCatalog.settings.has("world-only-mod.secretRule"), false, "player never receives world settings");
+});
 
-  const playerSettingsBuckets = new Map(playerCatalog.favoritesBuckets.settings.map(b => [b.id, b]));
-  assert.deepEqual(playerSettingsBuckets.get("recent")?.itemIds, ["core.maxFPS"]);
+test("areSettingValuesEquivalent treats same-meaning values as unmodified and keeps real differences", () => {
+  class Color extends Number {}
 
-  const gmKbBuckets = new Map(gmCatalog.favoritesBuckets.keybindings.map(b => [b.id, b]));
-  assert.equal(gmKbBuckets.get("conflicts")?.count, 4);
-  assert.equal(gmKbBuckets.get("modified")?.count, 3);
-  assert.deepEqual(gmKbBuckets.get("starred")?.itemIds, ["core.pause", "core.target"]);
+  // Equivalent representations of the same value.
+  assert.equal(areSettingValuesEquivalent(new Set(), [], {controlKind: "json", valueType: "array"}), true, "empty Set equals empty array");
+  assert.equal(areSettingValuesEquivalent(new Set(["b", "a"]), ["a", "b"], {controlKind: "json", valueType: "array"}), true, "Set order is irrelevant");
+  assert.equal(areSettingValuesEquivalent(new Color(0xffcd00), "#ffcd00", {controlKind: "color", valueType: "string"}), true, "Color object equals hex");
+  assert.equal(areSettingValuesEquivalent(new Color(0x41aa7d), "#41AA7D", {controlKind: "unknown"}), true, "Color object outside a color field");
+  assert.equal(areSettingValuesEquivalent("#ffffff", "white", {controlKind: "text", valueType: "string"}), true, "named color in a text setting");
+  assert.equal(areSettingValuesEquivalent("#abc", "#AABBCC", {controlKind: "color", valueType: "string"}), true, "short and long hex");
+  assert.equal(areSettingValuesEquivalent("4", 4, {controlKind: "select", valueType: "number"}), true, "choice keys stored as strings");
+  assert.equal(areSettingValuesEquivalent("none", "None", {controlKind: "select", valueType: "string"}), true, "choice key case");
+  assert.equal(areSettingValuesEquivalent("", null, {controlKind: "file", valueType: "string"}), true, "empty path");
+  assert.equal(areSettingValuesEquivalent({b: 1, a: undefined}, {b: 1}, {controlKind: "json", valueType: "object"}), true, "undefined members");
+
+  // Real differences stay modified.
+  assert.equal(areSettingValuesEquivalent("#ffffff", "#fffffe", {controlKind: "color", valueType: "string"}), false);
+  assert.equal(areSettingValuesEquivalent("red", "blue", {controlKind: "text", valueType: "string"}), false);
+  assert.equal(areSettingValuesEquivalent("Hello", "hello", {controlKind: "text", valueType: "string"}), false, "text keeps case");
+  assert.equal(areSettingValuesEquivalent("0", false, {controlKind: "select", valueType: "string"}), false, "unknowable choice stays flagged");
+  assert.equal(areSettingValuesEquivalent(new Set(["a"]), [], {controlKind: "json", valueType: "array"}), false);
+  assert.equal(areSettingValuesEquivalent(2, null, {controlKind: "select", valueType: "number"}), false);
+
+  // isModified uses the same rule.
+  const catalog = buildConfigCatalog({
+    isGM: true,
+    settings: [
+      {namespace: "dnd5e", key: "defaultSkills", name: "Default Skills", scope: "world", config: true, typeName: "SetField", default: [], value: new Set()},
+      {namespace: "dock", key: "color", name: "Color", scope: "world", config: true, typeName: "ColorField", default: "#ffcd00", value: new Color(0xffcd00)},
+      {namespace: "dfreds", key: "perm", name: "Permission", scope: "world", config: true, type: Number, choices: {1: "Player", 4: "GM"}, default: 4, value: "4"},
+      {namespace: "dock", key: "speed", name: "Speed", scope: "client", config: true, type: Number, default: 1, value: 2}
+    ]
+  });
+  assert.equal(catalog.settings.get("dnd5e.defaultSkills")?.isModified, false);
+  assert.equal(catalog.settings.get("dock.color")?.isModified, false);
+  assert.equal(catalog.settings.get("dfreds.perm")?.isModified, false);
+  assert.equal(catalog.settings.get("dock.speed")?.isModified, true);
+  assert.equal(normalizeColorValue("WHITE"), "#ffffff");
+  assert.deepEqual(canonicalizeSettingValue(new Map([["z", 1], ["a", new Set([2, 1])]])), {a: [1, 2], z: 1});
+});
+
+test("bare modifier keys shared as held-state bindings are not reported as conflicts", () => {
+  const records = buildConfigCatalog({
+    isGM: true,
+    keybindings: [
+      {namespace: "dnd5e", action: "skipDialog", name: "Skip Dialog", editable: [{key: "ShiftLeft"}], precedence: 1, order: 1},
+      {namespace: "sequencer", action: "multi", name: "Play Multiple", editable: [{key: "ShiftLeft"}], precedence: 1, order: 2},
+      {namespace: "item-piles", action: "force", name: "Force Drop", editable: [{key: "OsLeft"}], precedence: 1, order: 3},
+      {namespace: "dnd5e", action: "drag", name: "Force Move", editable: [{key: "OSLeft"}], precedence: 1, order: 4},
+      {namespace: "core", action: "chat", name: "Focus Chat", editable: [{key: "KeyC", modifiers: ["Shift"]}], precedence: 0, order: 5},
+      {namespace: "mass-edit", action: "copy", name: "Copy", editable: [{key: "KeyC", modifiers: ["Shift"]}], precedence: 1, order: 6}
+    ]
+  });
+  assert.equal(records.keybindings.get("dnd5e.skipDialog")?.hasConflict, false, "ShiftLeft shared by held-state readers");
+  assert.equal(records.keybindings.get("item-piles.force")?.hasConflict, false, "OS key spelled either way");
+  assert.equal(records.keybindings.get("mass-edit.copy")?.hasConflict, true, "real combo conflicts still report");
+  const shiftC = getComboKey({key: "KeyC", modifiers: ["Shift"]});
+  assert.deepEqual([...records.conflicts.keys()], [shiftC], "only the real combo is a conflict");
+  assert.equal(records.comboIndex.get(getComboKey({key: "ShiftLeft", modifiers: []}))?.participants.length, 2, "held modifiers stay available for reverse lookup");
 });
 
 test("ecosystem builder breaks dependency cycles and re-parents when intermediate module has no visible items", () => {

@@ -32,8 +32,15 @@
  * @typedef {import('../../types/config-lens.d.ts').WindowPositionPref} WindowPositionPref
  * @typedef {import('../../types/config-lens.d.ts').WorkbenchAnchor} WorkbenchAnchor
  * @typedef {import('../../types/config-lens.d.ts').WorkbenchMode} WorkbenchMode
- * @typedef {import('../../types/config-lens.d.ts').NavView} NavView
+ * @typedef {import('../../types/config-lens.d.ts').PageArrangement} PageArrangement
  */
+
+import {
+  createDefaultKeybindingsFilter,
+  createDefaultSettingsFilter,
+  normalizeKeybindingsFilter,
+  normalizeSettingsFilter
+} from "./search.mjs";
 
 export const MODULE_ID = "config-lens";
 
@@ -76,14 +83,18 @@ export function createDefaultUserPreferences() {
     starredMenus: [],
     starredKeybindings: [],
     customGroups: [],
+    moduleDomains: {},
     lastMode: "settings",
-    lastNavView: "domains",
-    lastSelection: {
+    lastArrangement: "source",
+    collapsedSections: [],
+    lastAnchors: {
       settings: null,
       keybindings: null
     },
-    collapsedGroups: [],
-    lastAnchor: null,
+    lastFilters: {
+      settings: createDefaultSettingsFilter(),
+      keybindings: createDefaultKeybindingsFilter()
+    },
     troubleshootMode: false
   };
 }
@@ -1208,59 +1219,72 @@ export function normalizeUserPreferences(raw) {
     for (const entry of obj.customGroups) {
       if (!entry || typeof entry !== "object") continue;
       const e = /** @type {Record<string, unknown>} */ (entry);
-      const id = typeof e.id === "string" ? e.id.trim() : "";
+      const rawId = typeof e.id === "string" ? e.id.trim() : "";
+      const id = rawId && !rawId.startsWith("custom:") ? `custom:${rawId}` : rawId;
       const name = typeof e.name === "string" ? e.name.trim() : "";
       if (!id || !name || seenIds.has(id)) continue;
       seenIds.add(id);
-      customGroups.push({
-        id,
-        name,
-        itemIds: strArray(e.itemIds)
-      });
+      customGroups.push({id, name});
+    }
+  }
+
+  /** @type {Record<string, string>} */
+  const moduleDomains = {};
+  if (obj.moduleDomains && typeof obj.moduleDomains === "object" && !Array.isArray(obj.moduleDomains)) {
+    for (const [moduleId, domainId] of Object.entries(/** @type {Record<string, unknown>} */ (obj.moduleDomains))) {
+      if (moduleId.trim() && typeof domainId === "string" && domainId.trim()) {
+        moduleDomains[moduleId.trim()] = domainId.trim();
+      }
     }
   }
 
   /** @type {WorkbenchMode} */
   const lastMode = obj.lastMode === "keybindings" ? "keybindings" : "settings";
-  /** @type {NavView} */
-  const lastNavView = obj.lastNavView === "ecosystems" || obj.lastNavView === "sources" || obj.lastNavView === "favorites"
-    ? obj.lastNavView
-    : "domains";
+  /** @type {PageArrangement} */
+  const lastArrangement = obj.lastArrangement === "domain" || obj.lastArrangement === "ecosystem"
+    ? obj.lastArrangement
+    : "source";
 
-  const rawSel = obj.lastSelection && typeof obj.lastSelection === "object"
-    ? /** @type {Record<string, unknown>} */ (obj.lastSelection)
-    : {};
-  const lastSelection = {
-    settings: typeof rawSel.settings === "string" && rawSel.settings ? rawSel.settings : null,
-    keybindings: typeof rawSel.keybindings === "string" && rawSel.keybindings ? rawSel.keybindings : null
-  };
-
-  /** @type {WorkbenchAnchor | null} */
-  let lastAnchor = null;
-  if (obj.lastAnchor && typeof obj.lastAnchor === "object") {
-    const a = /** @type {Record<string, unknown>} */ (obj.lastAnchor);
-    if (
-      (a.kind === "setting" || a.kind === "menu" || a.kind === "keybinding" || a.kind === "source" || a.kind === "domain") &&
-      typeof a.id === "string" && a.id
-    ) {
-      lastAnchor = {
-        kind: a.kind,
-        id: a.id,
-        ...(typeof a.namespace === "string" && a.namespace ? {namespace: a.namespace} : {})
-      };
+  /**
+   * @param {unknown} raw
+   * @returns {WorkbenchAnchor | null}
+   */
+  const toAnchor = raw => {
+    if (!raw || typeof raw !== "object") return null;
+    const a = /** @type {Record<string, unknown>} */ (raw);
+    if ((a.kind !== "setting" && a.kind !== "menu" && a.kind !== "keybinding") || typeof a.id !== "string" || !a.id) {
+      return null;
     }
-  }
+    return {
+      kind: a.kind,
+      id: a.id,
+      ...(typeof a.namespace === "string" && a.namespace ? {namespace: a.namespace} : {})
+    };
+  };
+  const rawAnchors = obj.lastAnchors && typeof obj.lastAnchors === "object"
+    ? /** @type {Record<string, unknown>} */ (obj.lastAnchors)
+    : {};
+  const rawFilters = obj.lastFilters && typeof obj.lastFilters === "object"
+    ? /** @type {Record<string, unknown>} */ (obj.lastFilters)
+    : {};
 
   return {
     starredSettings: strArray(obj.starredSettings),
     starredMenus: strArray(obj.starredMenus),
     starredKeybindings: strArray(obj.starredKeybindings),
     customGroups,
+    moduleDomains,
     lastMode,
-    lastNavView,
-    lastSelection,
-    collapsedGroups: strArray(obj.collapsedGroups),
-    lastAnchor,
+    lastArrangement,
+    collapsedSections: strArray(obj.collapsedSections),
+    lastAnchors: {
+      settings: toAnchor(rawAnchors.settings),
+      keybindings: toAnchor(rawAnchors.keybindings)
+    },
+    lastFilters: {
+      settings: normalizeSettingsFilter(/** @type {Partial<import('../../types/config-lens.d.ts').SettingsFilterState> | null} */ (rawFilters.settings ?? null)),
+      keybindings: normalizeKeybindingsFilter(/** @type {Partial<import('../../types/config-lens.d.ts').KeybindingsFilterState> | null} */ (rawFilters.keybindings ?? null))
+    },
     troubleshootMode: Boolean(obj.troubleshootMode)
   };
 }

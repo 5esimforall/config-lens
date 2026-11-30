@@ -190,7 +190,10 @@ function createSearchCatalog(isGM = true) {
       starredSettings: ["core.chatBubbles", "dice-so-nice.sfxVolume"],
       starredMenus: ["dice-so-nice.diceAppearance"],
       starredKeybindings: ["core.target"]
-    }
+    },
+    recentChanges: [
+      { id: "core.maxFPS", kind: "setting", namespace: "core", label: "最大帧率上限", sourceTitle: "Core", scope: "client", beforeValue: 30, afterValue: 60, timestamp: 1 }
+    ]
   });
 }
 
@@ -310,19 +313,31 @@ test("searchCatalog matches across all 8 hit sources with highlights and group d
   const multiMiss = searchCatalog(catalog, { mode: "settings", query: "midi 不存在的词" });
   assert.equal(multiMiss.total, 0);
 
-  // Fuzzy subsequence matching on short titles/english names & noise rejection on prose
-  const fuzzyRes = searchCatalog(catalog, { mode: "settings", query: "chtbbl" });
+  // Fuzzy subsequence matching stays inside one word and ranks as a weak match
+  const fuzzyRes = searchCatalog(catalog, { mode: "settings", query: "bubls" });
   assert.equal(fuzzyRes.items[0]?.id, "core.chatBubbles");
+  assert.equal(fuzzyRes.items[0]?.tier, "weak");
+  assert.equal(titleRes.items[0].tier, "strong");
+  assert.equal(searchCatalog(catalog, { mode: "settings", query: "chtbbl" }).total, 0, "letters are never stitched across words");
   assert.equal(matchFieldText("A very long description text with unrelated words scattered far apart here", "azx", { allowFuzzy: true }), null);
 
-  // Distribution (source & domain) and total vs limit
-  const allSettingsRes = searchCatalog(catalog, { mode: "settings", query: "", groupBy: "source", limit: 2 });
+  // Distribution by source and total vs limit
+  const allSettingsRes = searchCatalog(catalog, { mode: "settings", query: "", limit: 2 });
   assert.equal(allSettingsRes.total, 7);
   assert.equal(allSettingsRes.items.length, 2);
   assert.ok(allSettingsRes.distribution.reduce((sum, d) => sum + d.count, 0) === 7);
+});
 
-  const domainDistRes = searchCatalog(catalog, { mode: "settings", query: "", groupBy: "domain" });
-  assert.ok(domainDistRes.distribution.some(d => d.groupId === "chat-rolls"));
+test("fuzzy matching rejects cross-word and cross-key noise while keeping in-word and pinyin hits", () => {
+  // Regression: "fps" used to match these by picking letters from separate words or key parts.
+  for (const noisy of ["psfx.psfxLocation", "hideForAllPlayers", "Disable Persistent Effect Tips", "dramatic-rolls.disable-npc-rolls"]) {
+    assert.equal(matchFieldText(noisy, "fps"), null, `"fps" must not match ${noisy}`);
+  }
+  assert.equal(matchFieldText("core.maxFPS", "fps")?.fuzzy, false, "substring stays a strong match");
+  assert.equal(matchFieldText("performance", "prfrmnce")?.fuzzy, true, "in-word fuzzy still matches");
+  assert.equal(matchFieldText("自动旋转指示物", "自动指示物")?.fuzzy, true, "CJK run counts as one word");
+  assert.equal(matchFieldText("聊天气泡", "lt")?.fuzzy, false, "pinyin initials are strong");
+  assert.equal(matchFieldText("max frame rate", "mxf"), null, "multi-word fuzzy is rejected");
 });
 
 test("combinable filter chips work for both Settings mode and Keybindings mode", () => {
@@ -357,6 +372,15 @@ test("combinable filter chips work for both Settings mode and Keybindings mode",
   assert.equal(playerAudited.items.some(i => i.id === "midi-qol.workflowSettings"), false);
   assert.equal(playerAudited.items.some(i => i.id === "core.chatBubbles"), true);
   assert.equal(playerAudited.items.some(i => i.id === "dice-so-nice.diceAppearance"), true);
+
+  // Recent only: settings changed through the workbench
+  const recent = searchCatalog(catalog, {
+    mode: "settings",
+    query: "",
+    settingsFilter: { recentOnly: true }
+  });
+  assert.deepEqual(recent.items.map(i => i.id), ["core.maxFPS"]);
+  assert.equal(hasActiveSettingsFilter({ ...createDefaultSettingsFilter(), recentOnly: true }), true);
 
   // Keybindings filters: conflictsOnly
   const conflictsOnly = searchCatalog(catalog, {

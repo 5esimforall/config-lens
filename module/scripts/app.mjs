@@ -2,23 +2,26 @@
 
 /**
  * Config Lens ApplicationV2 Dual-Mode Workbench.
- * Provides unified Settings & Keybindings management with 4 navigation views,
- * bilingual/pinyin/key search, key-capture reverse lookup, direct setting editing,
- * safe keybinding recording with conflict execution order, reviewable dirty-diff
- * change plans, snapshots/presets/restore points, and orphaned setting cleanup.
+ * Shows every visible setting or keybinding on one continuous page with an
+ * outline rail, three section arrangements, in-place search and filter chips,
+ * key-capture reverse lookup, direct editing, conflict firing order, reviewable
+ * change plans, snapshots/restore points, and orphaned setting cleanup.
  */
 
 import {
+  areSettingValuesEquivalent,
+  BUILTIN_DOMAINS,
   buildConfigCatalog,
+  canonicalizeSettingValue,
   detectKeybindingConflicts,
   formatComboDisplay,
-  getComboKey
+  normalizeColorValue
 } from "./catalog.mjs";
 import {
   addEditableKeybinding,
+  areKeybindingListsEqual,
   clearChangePlan,
   createChangePlan,
-  deepEqual,
   formatKeybindingList,
   formatSettingValue,
   getEffectiveKeybindings,
@@ -44,10 +47,10 @@ import {
   hasActiveSettingsFilter,
   lookupKeybindingByCombo,
   matchesKeybindingsFilter,
-  matchesSettingsFilter,
   normalizeRecordedCombo,
   searchCatalog
 } from "./search.mjs";
+import {buildPageOutline, normalizeArrangement, normalizeCustomGroupId} from "./outline.mjs";
 import {
   buildOrphanCleanupPlan,
   buildSnapshot,
@@ -94,7 +97,6 @@ import {
  * @typedef {import('../../types/config-lens.d.ts').ConfigCatalog} ConfigCatalog
  * @typedef {import('../../types/config-lens.d.ts').ConfigLensOpenOptions} ConfigLensOpenOptions
  * @typedef {import('../../types/config-lens.d.ts').CustomDomainGroup} CustomDomainGroup
- * @typedef {import('../../types/config-lens.d.ts').DomainNavGroup} DomainNavGroup
  * @typedef {import('../../types/config-lens.d.ts').HighlightRange} HighlightRange
  * @typedef {import('../../types/config-lens.d.ts').KeyComboLookupResult} KeyComboLookupResult
  * @typedef {import('../../types/config-lens.d.ts').KeybindingCombo} KeybindingCombo
@@ -102,8 +104,11 @@ import {
  * @typedef {import('../../types/config-lens.d.ts').KeybindingRecord} KeybindingRecord
  * @typedef {import('../../types/config-lens.d.ts').KeybindingsFilterState} KeybindingsFilterState
  * @typedef {import('../../types/config-lens.d.ts').MenuRecord} MenuRecord
- * @typedef {import('../../types/config-lens.d.ts').NavView} NavView
  * @typedef {import('../../types/config-lens.d.ts').OrphanReport} OrphanReport
+ * @typedef {import('../../types/config-lens.d.ts').PageArrangement} PageArrangement
+ * @typedef {import('../../types/config-lens.d.ts').PageGroup} PageGroup
+ * @typedef {import('../../types/config-lens.d.ts').PageOutline} PageOutline
+ * @typedef {import('../../types/config-lens.d.ts').PageSection} PageSection
  * @typedef {import('../../types/config-lens.d.ts').RecentChangeRecord} RecentChangeRecord
  * @typedef {import('../../types/config-lens.d.ts').ReloadImpactSummary} ReloadImpactSummary
  * @typedef {import('../../types/config-lens.d.ts').RestorePointRecord} RestorePointRecord
@@ -120,6 +125,20 @@ import {
  * @typedef {import('../../types/config-lens.d.ts').WorkbenchDrawer} WorkbenchDrawer
  * @typedef {import('../../types/config-lens.d.ts').WorkbenchMode} WorkbenchMode
  * @typedef {import('../../types/config-lens.d.ts').WorkbenchViewState} WorkbenchViewState
+ */
+
+/**
+ * Entries the page shows under the current query and filter chips.
+ * `active` is false when neither is set and the whole page is visible.
+ * @typedef {{
+ *   active: boolean;
+ *   hasQuery: boolean;
+ *   items: Map<string, SearchResultItem>;
+ *   total: number;
+ *   weakCount: number;
+ *   matchOrder: Array<{ kind: SearchResultItem["kind"]; id: string; sectionId: string }>;
+ *   sectionCounts: Map<string, number>;
+ * }} PageVisibility
  */
 
 /** @type {ConfigLensApp | null} */
@@ -292,41 +311,15 @@ function notify(message, level = "info") {
 }
 
 /**
- * Resolve a localized label for a builtin or custom domain group.
- * @param {DomainNavGroup} domain
- * @returns {string}
+ * Hide Foundry's tooltip when the element it describes was removed by a re-render;
+ * otherwise the tooltip stays on screen with no element to leave.
  */
-function domainTitle(domain) {
-  if (!domain.isCustom && domain.labelKey) {
-    const localized = l(domain.labelKey);
-    if (localized !== domain.labelKey) return localized;
-  }
-  return domain.label || domain.id;
-}
-
-/**
- * Normalize a custom domain group ID to match `catalog.mjs`'s `"custom:"` prefix.
- * @param {string} id
- * @returns {string}
- */
-function normalizeCustomGroupId(id) {
-  const trimmed = String(id ?? "").trim();
-  if (!trimmed) return "";
-  return trimmed.startsWith("custom:") ? trimmed : `custom:${trimmed}`;
-}
-
-/**
- * Resolve the display label for an Ecosystem nav group.
- * Only the aggregate `"eco:libraries"` bucket maps to the generic Shared Libraries label;
- * individual `"lib:*"` groups preserve their module title.
- * @param {import('../../types/config-lens.d.ts').EcosystemNavGroup} eco
- * @returns {string}
- */
-function ecosystemLabel(eco) {
-  if (eco.kind === "core-system") return l("Ecosystem.CoreSystem");
-  if (eco.kind === "standalone") return l("Ecosystem.Standalone");
-  if (eco.id === "eco:libraries") return l("Ecosystem.Libraries");
-  return eco.title || eco.id;
+function dismissDetachedTooltip() {
+  if (typeof game === "undefined" || typeof document === "undefined") return;
+  const manager = /** @type {{ element?: HTMLElement | null, deactivate?: () => void } | undefined} */ (
+    /** @type {unknown} */ (game.tooltip)
+  );
+  if (manager?.element && !document.body.contains(manager.element)) manager.deactivate?.();
 }
 
 /**
@@ -379,7 +372,7 @@ function escapeHtml(text) {
 function serializeJsonInput(value) {
   if (typeof value === "string") return value;
   try {
-    return JSON.stringify(value ?? null, null, 2);
+    return JSON.stringify(canonicalizeSettingValue(value), null, 2);
   } catch {
     return String(value ?? "");
   }
@@ -428,6 +421,20 @@ export class ConfigLensApp extends BaseApplicationV2 {
   #keyLookupResult = null;
   /** @type {SearchResult | null} */
   #lastSearchResult = null;
+  /** @type {PageOutline | null} */
+  #outline = null;
+  /** @type {ConfigCatalog | null} */
+  #outlineCatalog = null;
+  /** @type {Map<string, PageSection>} */
+  #sectionById = new Map();
+  /** @type {PageVisibility | null} */
+  #visibility = null;
+  /** Entry at the top of the page when a search started, restored if no match is selected. */
+  /** @type {WorkbenchAnchor | null} */
+  #preSearchAnchor = null;
+  /** @type {Map<string, HTMLElement>} */
+  #railItems = new Map();
+  #scrollSpyFrame = 0;
   /** @type {ReloadImpactSummary | null} */
   #pendingReloadNotice = null;
 
@@ -452,6 +459,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
   #orphanReport = null;
   /** @type {Set<string>} */
   #orphanSelected = new Set();
+  #orphanDormantOpen = false;
 
   /* DOM refs & timers */
   /** @type {HTMLElement | null} */
@@ -663,31 +671,28 @@ export class ConfigLensApp extends BaseApplicationV2 {
 
     const catalog = this.#requireCatalog();
     const mode = this.#prefs.lastMode === "keybindings" ? "keybindings" : "settings";
-    const navView = this.#prefs.lastNavView ?? "domains";
-    const initialSelected = this.#prefs.lastSelection?.[mode] ?? null;
 
     this.#exportScopes = catalog.isGM ? new Set(["world", "user", "client"]) : new Set(["user", "client"]);
 
     this.#view = {
       mode,
-      navView,
-      selectedNavId: initialSelected,
+      arrangement: normalizeArrangement(this.#prefs.lastArrangement),
       query: "",
       keyCaptureSearch: false,
       capturedSearchCombo: null,
       activeMatchIndex: -1,
-      anchor: this.#prefs.lastAnchor ?? null,
+      showWeakMatches: false,
+      anchor: this.#prefs.lastAnchors?.[mode] ?? null,
+      activeSectionId: null,
       troubleshootMode: Boolean(this.#prefs.troubleshootMode),
-      settingsFilter: createDefaultSettingsFilter(),
-      keybindingsFilter: createDefaultKeybindingsFilter(),
-      collapsedGroupIds: new Set(this.#prefs.collapsedGroups ?? []),
+      settingsFilter: {...this.#prefs.lastFilters.settings},
+      keybindingsFilter: {...this.#prefs.lastFilters.keybindings},
+      collapsedSections: new Set(this.#prefs.collapsedSections ?? []),
+      expandedKeybindingSections: new Set(),
       expandedHintIds: new Set(),
       drawerOpen: "none",
-      recordingTarget: null,
-      moduleKeybindingsExpanded: false
+      recordingTarget: null
     };
-
-    this.#ensureValidSelection();
   }
 
   #reloadCatalog() {
@@ -700,49 +705,44 @@ export class ConfigLensApp extends BaseApplicationV2 {
   }
 
   /**
-   * Apply programmatic open options (switching mode, navigating to a module/domain/setting/keybinding/drawer).
-   * Preserves any existing unsaved drafts cleanly.
+   * Apply programmatic open options: switch mode or arrangement, reveal a module,
+   * domain, setting, or keybinding, set a query, or open a drawer.
+   * Preserves any existing unsaved drafts.
    * @param {ConfigLensOpenOptions} options
    */
   applyOpenOptions(options) {
     const view = this.#requireView();
     const catalog = this.#requireCatalog();
+    const previousMode = view.mode;
 
-    if (options.mode === "settings" || options.mode === "keybindings") {
-      view.mode = options.mode;
-    }
-    if (options.navView) {
-      view.navView = options.navView;
-    }
-    if (options.moduleId) {
-      view.navView = "sources";
-      view.selectedNavId = options.moduleId;
-      view.anchor = {kind: "source", id: options.moduleId, namespace: options.moduleId};
-    }
-    if (options.domainId) {
-      view.navView = "domains";
-      view.selectedNavId = options.domainId;
-      view.anchor = {kind: "domain", id: options.domainId};
-    }
+    if (options.mode === "settings" || options.mode === "keybindings") view.mode = options.mode;
+    if (options.settingKey) view.mode = "settings";
+    if (options.actionId) view.mode = "keybindings";
+    if (options.arrangement) view.arrangement = normalizeArrangement(options.arrangement);
+    if (options.domainId) view.arrangement = "domain";
+
+    /** @type {{ kind: "item", id: string } | { kind: "namespace", id: string } | { kind: "group", id: string } | null} */
+    let reveal = null;
     if (options.settingKey) {
       const rec = catalog.settings.get(options.settingKey);
-      view.mode = "settings";
-      view.navView = "sources";
-      view.selectedNavId = rec?.namespace ?? options.settingKey.split(".")[0] ?? null;
-      view.query = "";
-      view.anchor = {kind: "setting", id: options.settingKey, namespace: view.selectedNavId ?? undefined};
-    }
-    if (options.actionId) {
+      view.anchor = {kind: "setting", id: options.settingKey, namespace: rec?.namespace};
+      reveal = {kind: "item", id: options.settingKey};
+    } else if (options.actionId) {
       const kb = catalog.keybindings.get(options.actionId);
-      view.mode = "keybindings";
-      view.navView = "sources";
-      view.selectedNavId = kb?.namespace ?? options.actionId.split(".")[0] ?? null;
-      view.query = "";
-      view.anchor = {kind: "keybinding", id: options.actionId, namespace: view.selectedNavId ?? undefined};
+      view.anchor = {kind: "keybinding", id: options.actionId, namespace: kb?.namespace};
+      reveal = {kind: "item", id: options.actionId};
+    } else if (options.moduleId) {
+      reveal = {kind: "namespace", id: options.moduleId};
+    } else if (options.domainId) {
+      reveal = {kind: "group", id: options.domainId};
+    } else if (view.mode !== previousMode) {
+      view.anchor = this.#prefs.lastAnchors?.[view.mode] ?? null;
     }
-    if (typeof options.query === "string") {
-      view.query = options.query;
-      view.activeMatchIndex = options.query.trim() ? 0 : -1;
+
+    if (reveal || typeof options.query === "string" || view.mode !== previousMode) {
+      view.query = typeof options.query === "string" ? options.query : "";
+      view.activeMatchIndex = view.query.trim() ? 0 : -1;
+      view.showWeakMatches = false;
     }
     if (options.drawer) {
       view.drawerOpen = options.drawer;
@@ -751,99 +751,35 @@ export class ConfigLensApp extends BaseApplicationV2 {
 
     view.recordingTarget = null;
     view.keyCaptureSearch = false;
+    view.capturedSearchCombo = null;
+    this.#keyLookupResult = null;
     this.#recordingError = null;
-    this.#ensureValidSelection();
     this.#persistViewPreferences();
     this.#renderAll();
-    this.#scrollToAnchor();
-  }
 
-  #ensureValidSelection() {
-    const view = this.#requireView();
-    const catalog = this.#requireCatalog();
-
-    if (view.navView === "domains") {
-      const valid = catalog.domains.some(d => d.id === view.selectedNavId);
-      if (!valid) {
-        const firstNonEmpty = catalog.domains.find(d =>
-          view.mode === "settings"
-            ? (d.settingIds.length + d.menuIds.length) > 0
-            : d.keybindingIds.length > 0
-        ) ?? catalog.domains[0];
-        view.selectedNavId = firstNonEmpty?.id ?? null;
-      }
-      return;
-    }
-
-    if (view.navView === "ecosystems") {
-      const allIds = new Set();
-      for (const eco of catalog.ecosystems) {
-        allIds.add(`eco:${eco.id}`);
-        for (const member of eco.members) allIds.add(`src:${member.id}`);
-      }
-      if (!view.selectedNavId || !allIds.has(view.selectedNavId)) {
-        const firstEco = catalog.ecosystems.find(e =>
-          view.mode === "settings"
-            ? (e.settingCount + e.menuCount) > 0
-            : e.keybindingCount > 0
-        ) ?? catalog.ecosystems[0];
-        view.selectedNavId = firstEco ? `eco:${firstEco.id}` : null;
-      }
-      return;
-    }
-
-    if (view.navView === "sources") {
-      const visibleSources = this.#getVisibleSources();
-      const valid = visibleSources.some(s => s.id === view.selectedNavId);
-      if (!valid) {
-        view.selectedNavId = visibleSources[0]?.id ?? null;
-      }
-      return;
-    }
-
-    if (view.navView === "favorites") {
-      const buckets = this.#getActiveBuckets();
-      const valid = buckets.some(b => b.id === view.selectedNavId);
-      if (!valid) {
-        view.selectedNavId = buckets[0]?.id ?? null;
-      }
-    }
+    if (reveal?.kind === "item") this.#revealItem(reveal.id, "center");
+    else if (reveal?.kind === "namespace") this.#scrollToNamespace(reveal.id);
+    else if (reveal?.kind === "group") this.#scrollToGroup(reveal.id);
+    else this.#scrollToAnchor("start");
   }
 
   #persistViewPreferences() {
     if (!this.#view) return;
-    const nextSelection = {
-      ...this.#prefs.lastSelection,
-      [this.#view.mode]: this.#view.selectedNavId
-    };
+    const view = this.#view;
+    const topAnchor = this.#captureTopAnchor() ?? view.anchor;
     this.#prefs = {
       ...this.#prefs,
-      lastMode: this.#view.mode,
-      lastNavView: this.#view.navView,
-      lastSelection: nextSelection,
-      collapsedGroups: Array.from(this.#view.collapsedGroupIds),
-      lastAnchor: this.#view.anchor,
-      troubleshootMode: this.#view.troubleshootMode
+      lastMode: view.mode,
+      lastArrangement: view.arrangement,
+      collapsedSections: Array.from(view.collapsedSections),
+      lastAnchors: {...this.#prefs.lastAnchors, [view.mode]: topAnchor},
+      lastFilters: {
+        settings: {...view.settingsFilter},
+        keybindings: {...view.keybindingsFilter}
+      },
+      troubleshootMode: view.troubleshootMode
     };
     void saveUserPreferences(this.#prefs);
-  }
-
-  /** @returns {import('../../types/config-lens.d.ts').SourceDirectoryEntry[]} */
-  #getVisibleSources() {
-    const catalog = this.#requireCatalog();
-    const mode = this.#requireView().mode;
-    return catalog.sourcesList.filter(src =>
-      mode === "settings" ? src.totalVisibleSettingsMode > 0 : src.totalVisibleKeybindingsMode > 0
-    );
-  }
-
-  /** @returns {import('../../types/config-lens.d.ts').FavoritesNavBucket[]} */
-  #getActiveBuckets() {
-    const catalog = this.#requireCatalog();
-    const mode = this.#requireView().mode;
-    return mode === "settings"
-      ? catalog.favoritesBuckets.settings
-      : catalog.favoritesBuckets.keybindings;
   }
 
   /**
@@ -903,6 +839,15 @@ export class ConfigLensApp extends BaseApplicationV2 {
         this.#closeDrawer();
       }
     });
+
+    main.addEventListener("scroll", () => {
+      if (this.#scrollSpyFrame) return;
+      const schedule = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (/** @type {() => void} */ cb) => setTimeout(cb, 16);
+      this.#scrollSpyFrame = Number(schedule(() => {
+        this.#scrollSpyFrame = 0;
+        this.#updateScrollSpy();
+      }));
+    }, {passive: true});
 
     return shell;
   }
@@ -991,8 +936,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
     // 4. Arrow navigation across search matches.
     if (
       (event.key === "ArrowDown" || event.key === "ArrowUp") &&
-      this.#lastSearchResult &&
-      this.#lastSearchResult.items.length > 0 &&
+      view.query.trim().length > 0 &&
+      (this.#visibility?.matchOrder.length ?? 0) > 0 &&
       view.drawerOpen === "none"
     ) {
       const targetTag = event.target && "tagName" in event.target ? /** @type {HTMLElement} */ (event.target).tagName : "";
@@ -1036,8 +981,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
   #renderAll() {
     this.#renderTopbar();
     this.#renderCommandbar();
-    this.#renderRail();
     this.#renderMain();
+    this.#renderRail();
     this.#renderReloadBanner();
     this.#renderFooter();
     this.#renderDrawer();
@@ -1091,10 +1036,12 @@ export class ConfigLensApp extends BaseApplicationV2 {
       pressed: view.troubleshootMode
     });
     troubleshootBtn.addEventListener("click", () => {
+      const anchor = this.#captureTopAnchor();
       view.troubleshootMode = !view.troubleshootMode;
       this.#persistViewPreferences();
       this.#renderTopbar();
       this.#renderMain();
+      if (anchor) this.#revealItem(anchor.id, "start");
     });
     tools.append(troubleshootBtn);
 
@@ -1131,6 +1078,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     tools.append(orphansBtn);
 
     this.#topbarEl.replaceChildren(switcher, tools);
+    dismissDetachedTooltip();
   }
 
   #renderCommandbar() {
@@ -1158,14 +1106,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       ? l("Search.KeyCaptureActive")
       : (view.mode === "keybindings" ? l("Search.PlaceholderKeybindings") : l("Search.Placeholder"));
     input.setAttribute("aria-label", l("Search.Label"));
-    input.addEventListener("input", () => {
-      view.query = input.value;
-      view.activeMatchIndex = view.query.trim() ? 0 : -1;
-      view.capturedSearchCombo = null;
-      this.#keyLookupResult = null;
-      this.#renderMain();
-      this.#syncSearchNavChrome();
-    });
+    input.addEventListener("input", () => this.#onQueryInput(input.value));
     this.#searchInput = input;
 
     const kbdHint = el("kbd", "cl-kbd", "/");
@@ -1186,7 +1127,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     // Match Up/Down navigation controls
     const searchNav = el("div", "cl-search-nav");
     searchNav.dataset.role = "search-nav";
-    const totalMatches = this.#lastSearchResult?.items.length ?? 0;
+    const totalMatches = this.#visibility?.matchOrder.length ?? 0;
     searchNav.hidden = !(view.query.trim().length > 0 && totalMatches > 0);
     const posSpan = el("span", "cl-search-nav__pos", totalMatches ? `${Math.max(1, view.activeMatchIndex + 1)} / ${totalMatches}` : "");
     posSpan.dataset.role = "search-nav-pos";
@@ -1250,18 +1191,18 @@ export class ConfigLensApp extends BaseApplicationV2 {
           if (next.has(spec.scope)) next.delete(spec.scope);
           else next.add(spec.scope);
           f.scopes = Array.from(next);
-          this.#renderCommandbar();
-          this.#renderMain();
+          this.#onFiltersChanged();
         });
         chipsRow.append(chip);
       }
 
       chipsRow.append(el("span", "cl-chip-sep"));
 
-      /** @type {Array<{ key: "modifiedOnly" | "starredOnly" | "reloadOnly" | "menusOnly" | "playerVisibleOnly", label: string, gmOnly?: boolean }>} */
+      /** @type {Array<{ key: "modifiedOnly" | "starredOnly" | "recentOnly" | "reloadOnly" | "menusOnly" | "playerVisibleOnly", label: string, gmOnly?: boolean }>} */
       const toggles = [
         {key: "modifiedOnly", label: l("Filter.ModifiedOnly")},
         {key: "starredOnly", label: l("Filter.StarredOnly")},
+        {key: "recentOnly", label: l("Filter.RecentOnly")},
         {key: "reloadOnly", label: l("Filter.ReloadOnly")},
         {key: "menusOnly", label: l("Filter.MenusOnly")},
         {key: "playerVisibleOnly", label: l("Filter.PlayerVisibleOnly"), gmOnly: true}
@@ -1275,8 +1216,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
         chip.setAttribute("aria-pressed", String(active));
         chip.addEventListener("click", () => {
           f[spec.key] = !f[spec.key];
-          this.#renderCommandbar();
-          this.#renderMain();
+          this.#onFiltersChanged();
         });
         chipsRow.append(chip);
       }
@@ -1287,11 +1227,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
           label: l("Filter.ResetFilters"),
           className: "cl-btn cl-btn--quiet cl-btn--xs"
         });
-        resetBtn.addEventListener("click", () => {
-          view.settingsFilter = createDefaultSettingsFilter();
-          this.#renderCommandbar();
-          this.#renderMain();
-        });
+        resetBtn.addEventListener("click", () => this.#resetFilters());
         chipsRow.append(resetBtn);
       }
     } else {
@@ -1312,8 +1248,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
         chip.setAttribute("aria-pressed", String(active));
         chip.addEventListener("click", () => {
           f[spec.key] = !f[spec.key];
-          this.#renderCommandbar();
-          this.#renderMain();
+          this.#onFiltersChanged();
         });
         chipsRow.append(chip);
       }
@@ -1324,16 +1259,13 @@ export class ConfigLensApp extends BaseApplicationV2 {
           label: l("Filter.ResetFilters"),
           className: "cl-btn cl-btn--quiet cl-btn--xs"
         });
-        resetBtn.addEventListener("click", () => {
-          view.keybindingsFilter = createDefaultKeybindingsFilter();
-          this.#renderCommandbar();
-          this.#renderMain();
-        });
+        resetBtn.addEventListener("click", () => this.#resetFilters());
         chipsRow.append(resetBtn);
       }
     }
 
     this.#commandbarEl.replaceChildren(topRow, chipsRow);
+    dismissDetachedTooltip();
 
     if (hadSearchFocus && this.#searchInput) {
       this.#searchInput.focus();
@@ -1356,285 +1288,270 @@ export class ConfigLensApp extends BaseApplicationV2 {
     const pos = /** @type {HTMLElement | null} */ (this.#commandbarEl.querySelector('[data-role="search-nav-pos"]'));
     if (kbd) kbd.hidden = Boolean(view.query);
     if (clear) clear.hidden = !view.query;
-    const total = this.#lastSearchResult?.items.length ?? 0;
+    const total = this.#visibility?.matchOrder.length ?? 0;
     if (nav) nav.hidden = !(view.query.trim().length > 0 && total > 0);
     if (pos) pos.textContent = total ? `${Math.max(1, view.activeMatchIndex + 1)} / ${total}` : "";
   }
 
   /* -------------------------------------------------------------------------- */
-  /*  Left Navigation Rail (4 Views)                                            */
+  /*  Outline Rail                                                              */
   /* -------------------------------------------------------------------------- */
+
+  /** @returns {PageOutline} */
+  #getOutline() {
+    const view = this.#requireView();
+    const catalog = this.#requireCatalog();
+    const cached = this.#outline;
+    if (cached && cached.mode === view.mode && cached.arrangement === view.arrangement && this.#outlineCatalog === catalog) {
+      return cached;
+    }
+    const outline = buildPageOutline(catalog, {
+      mode: view.mode,
+      arrangement: view.arrangement,
+      moduleDomains: this.#prefs.moduleDomains,
+      customGroups: this.#prefs.customGroups
+    });
+    this.#outline = outline;
+    this.#outlineCatalog = catalog;
+    this.#sectionById = new Map(outline.sections.map(s => [s.id, s]));
+    return outline;
+  }
+
+  /**
+   * @param {PageSection} section
+   * @returns {string}
+   */
+  #sectionTitle(section) {
+    return section.sourceKind === "core" ? l("Source.Core") : section.title;
+  }
+
+  /**
+   * Count entries, modified entries, and conflicts of one section in the current mode,
+   * including staged drafts so counts follow edits immediately.
+   * @param {PageSection} section
+   * @param {ReturnType<typeof detectKeybindingConflicts>} liveConflicts
+   */
+  #sectionStats(section, liveConflicts) {
+    const catalog = this.#requireCatalog();
+    const view = this.#requireView();
+    if (view.mode === "settings") {
+      let modified = 0;
+      for (const id of section.settingIds) {
+        const setting = catalog.settings.get(id);
+        if (setting && this.#isSettingEffectivelyModified(setting)) modified++;
+      }
+      return {total: section.settingIds.length + section.menuIds.length, modified, conflicts: 0};
+    }
+    let modified = 0;
+    let conflicts = 0;
+    for (const id of section.keybindingIds) {
+      const kb = catalog.keybindings.get(id);
+      if (!kb) continue;
+      if (kb.isModified || this.#plan.keybindings.has(id)) modified++;
+      if ((liveConflicts.conflictKeysByAction.get(id)?.length ?? 0) > 0) conflicts++;
+    }
+    return {total: section.keybindingIds.length, modified, conflicts};
+  }
+
+  /** @param {SettingRecord} setting */
+  #isSettingEffectivelyModified(setting) {
+    return !areSettingValuesEquivalent(getEffectiveSettingValue(this.#plan, setting), setting.defaultValue, setting);
+  }
+
+  /** @param {PageGroup} group */
+  #groupTitle(group) {
+    if (group.labelKey) {
+      const localized = l(group.labelKey);
+      if (localized !== group.labelKey) return localized;
+    }
+    return group.label || group.id;
+  }
 
   #renderRail() {
     if (!this.#railEl) return;
+    const view = this.#requireView();
+    const outline = this.#getOutline();
+    const liveConflicts = this.#getLiveConflicts();
+    const vis = this.#visibility;
+
+    const switcher = el("div", "cl-arrangement");
+    switcher.setAttribute("role", "radiogroup");
+    switcher.setAttribute("aria-label", l("Arrangement.Label"));
+    /** @type {Array<{ id: PageArrangement, icon: string }>} */
+    const specs = [
+      {id: "source", icon: "fa-solid fa-cubes"},
+      {id: "domain", icon: "fa-solid fa-layer-group"},
+      {id: "ecosystem", icon: "fa-solid fa-diagram-project"}
+    ];
+    for (const spec of specs) {
+      const active = view.arrangement === spec.id;
+      const option = el("button", `cl-arrangement__option${active ? " is-active" : ""}`);
+      option.type = "button";
+      option.dataset.arrangement = spec.id;
+      option.setAttribute("role", "radio");
+      option.setAttribute("aria-checked", String(active));
+      setTooltip(option, l(`CONFIGLENS.Arrangement.${spec.id}Hint`));
+      option.append(ic(spec.icon), el("span", "", l(`CONFIGLENS.Arrangement.${spec.id}`)));
+      option.addEventListener("click", () => this.#setArrangement(spec.id));
+      switcher.append(option);
+    }
+
+    const list = el("nav", "cl-outline");
+    list.setAttribute("aria-label", l("Outline.Label"));
+    /** @type {Map<string, HTMLElement>} */
+    const items = new Map();
+
+    for (const group of outline.groups) {
+      const sections = group.sectionIds
+        .map(id => this.#sectionById.get(id))
+        .filter(/** @returns {s is PageSection} */ s => Boolean(s));
+      if (!sections.length) continue;
+      if (group.kind !== "all") {
+        const groupHits = vis?.active ? sections.reduce((sum, s) => sum + (vis.sectionCounts.get(s.id) ?? 0), 0) : null;
+        const head = el("button", `cl-outline__group${groupHits === 0 ? " is-dimmed" : ""}`);
+        head.type = "button";
+        head.dataset.groupId = group.id;
+        head.append(ic(`cl-outline__icon ${group.icon || "fa-solid fa-folder"}`), el("span", "cl-outline__label", this.#groupTitle(group)));
+        if (groupHits !== null) head.append(el("span", "cl-outline__count", groupHits));
+        head.addEventListener("click", () => this.#scrollToGroup(group.id));
+        list.append(head);
+      }
+
+      for (const section of sections) {
+        const stats = this.#sectionStats(section, liveConflicts);
+        const hits = vis?.active ? (vis.sectionCounts.get(section.id) ?? 0) : null;
+        const isActive = view.activeSectionId === section.id;
+        const item = el("button", `cl-outline__item${isActive ? " is-active" : ""}${hits === 0 ? " is-dimmed" : ""}`);
+        item.type = "button";
+        item.dataset.sectionId = section.id;
+        item.style.setProperty("--depth", String(section.depth));
+        const label = el("span", "cl-outline__label", this.#sectionTitle(section));
+        setTooltip(item, this.#sectionTitle(section));
+        item.append(label);
+        if (stats.conflicts > 0) {
+          const dot = el("span", "cl-outline__dot cl-outline__dot--conflict");
+          setTooltip(dot, t("Outline.ConflictTooltip", {count: stats.conflicts}));
+          item.append(dot);
+        } else if (stats.modified > 0) {
+          const dot = el("span", "cl-outline__dot cl-outline__dot--modified");
+          setTooltip(dot, t("Outline.ModifiedTooltip", {count: stats.modified}));
+          item.append(dot);
+        }
+        const countEl = el("span", "cl-outline__count", hits ?? stats.total);
+        setTooltip(countEl, hits !== null ? t("Outline.HitsTooltip", {count: hits}) : t("Outline.TotalTooltip", {count: stats.total}));
+        item.append(countEl);
+        item.disabled = hits === 0;
+        item.addEventListener("click", () => this.#scrollToSection(section.id));
+        items.set(section.id, item);
+        list.append(item);
+      }
+    }
+
+    this.#railItems = items;
+    this.#railEl.replaceChildren(switcher, list);
+    dismissDetachedTooltip();
+  }
+
+  /** @param {PageArrangement} arrangement */
+  #setArrangement(arrangement) {
+    const view = this.#requireView();
+    if (view.arrangement === arrangement) return;
+    const anchor = this.#captureTopAnchor();
+    view.arrangement = arrangement;
+    this.#persistViewPreferences();
+    this.#renderMain();
+    this.#renderRail();
+    if (anchor) {
+      view.anchor = anchor;
+      this.#revealItem(anchor.id, "start");
+    } else if (this.#mainEl) {
+      this.#mainEl.scrollTop = 0;
+    }
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /*  Single-Page Main Content                                                  */
+  /* -------------------------------------------------------------------------- */
+
+  /**
+   * Decide which entries the page shows under the current query and filter chips,
+   * listing matches in page order with per-section hit counts.
+   * @param {PageOutline} outline
+   * @param {ReturnType<typeof detectKeybindingConflicts>} liveConflicts
+   * @returns {PageVisibility}
+   */
+  #computeVisibility(outline, liveConflicts) {
     const catalog = this.#requireCatalog();
     const view = this.#requireView();
+    const hasQuery = view.query.trim().length > 0;
+    const hasFilter = view.mode === "settings"
+      ? hasActiveSettingsFilter(view.settingsFilter)
+      : hasActiveKeybindingsFilter(view.keybindingsFilter);
 
-    const tabs = el("nav", "cl-nav-tabs");
-    tabs.setAttribute("aria-label", l("Nav.Label"));
-    /** @type {Array<{ id: NavView, label: string, icon: string }>} */
-    const tabSpecs = [
-      {id: "domains", label: l("Nav.Domains"), icon: "fa-solid fa-layer-group"},
-      {id: "ecosystems", label: l("Nav.Ecosystems"), icon: "fa-solid fa-diagram-project"},
-      {id: "sources", label: l("Nav.Sources"), icon: "fa-solid fa-cubes"},
-      {id: "favorites", label: l("Nav.Favorites"), icon: "fa-solid fa-star"}
-    ];
-    for (const spec of tabSpecs) {
-      const tab = el("button", `cl-nav-tab${view.navView === spec.id ? " is-active" : ""}`);
-      tab.type = "button";
-      tab.dataset.navView = spec.id;
-      tab.setAttribute("aria-pressed", String(view.navView === spec.id));
-      tab.append(ic(spec.icon), el("span", "", spec.label));
-      tab.addEventListener("click", () => {
-        view.navView = spec.id;
-        this.#ensureValidSelection();
-        this.#persistViewPreferences();
-        this.#renderRail();
-        this.#renderMain();
-      });
-      tabs.append(tab);
-    }
-
-    const body = el("div", "cl-rail__body");
-    const liveConflicts = this.#getLiveConflicts();
-
-    if (view.navView === "domains") {
-      const builtins = catalog.domains.filter(d => !d.isCustom);
-      for (const domain of builtins) {
-        const count = view.mode === "settings"
-          ? domain.settingIds.length + domain.menuIds.length
-          : domain.keybindingIds.length;
-        const modCount = view.mode === "settings" ? domain.modifiedSettingCount : domain.modifiedKeybindingCount;
-        const conflictCount = view.mode === "keybindings"
-          ? domain.keybindingIds.filter(id => (liveConflicts.conflictKeysByAction.get(id)?.length ?? 0) > 0).length
-          : 0;
-        body.append(this.#buildNavItem({
-          id: domain.id,
-          label: domainTitle(domain),
-          icon: domain.icon || "fa-solid fa-folder",
-          count,
-          modCount,
-          conflictCount,
-          active: view.selectedNavId === domain.id,
-          onClick: () => this.#selectNav(domain.id, {kind: "domain", id: domain.id})
-        }));
-      }
-
-      // Custom groups header + create button
-      const customHead = el("div", "cl-rail__section-title");
-      customHead.append(el("span", "", l("CustomGroup.Title")));
-      const addGroupBtn = btn({
-        action: "create-custom-group",
-        iconClass: "fa-solid fa-plus",
-        label: l("CustomGroup.Add"),
-        className: "cl-btn cl-btn--quiet cl-btn--xs"
-      });
-      addGroupBtn.addEventListener("click", () => {
-        void this.#promptCreateCustomGroup();
-      });
-      customHead.append(addGroupBtn);
-      body.append(customHead);
-
-      const customs = catalog.domains.filter(d => d.isCustom);
-      for (const cg of customs) {
-        const count = view.mode === "settings"
-          ? cg.settingIds.length + cg.menuIds.length
-          : cg.keybindingIds.length;
-        body.append(this.#buildNavItem({
-          id: cg.id,
-          label: cg.label,
-          icon: "fa-solid fa-folder-bookmark",
-          count,
-          modCount: view.mode === "settings" ? cg.modifiedSettingCount : cg.modifiedKeybindingCount,
-          conflictCount: 0,
-          active: view.selectedNavId === cg.id,
-          onClick: () => this.#selectNav(cg.id, {kind: "domain", id: cg.id})
-        }));
-      }
-    } else if (view.navView === "ecosystems") {
-      // Collapse / Expand all control
-      const ecoBar = el("div", "cl-rail__section-title");
-      const allCollapsed = catalog.ecosystems.length > 0 && catalog.ecosystems.every(e => view.collapsedGroupIds.has(e.id));
-      const toggleAll = btn({
-        action: "toggle-all-ecosystems",
-        label: allCollapsed ? l("Nav.ExpandAll") : l("Nav.CollapseAll"),
-        className: "cl-btn cl-btn--quiet cl-btn--xs"
-      });
-      toggleAll.addEventListener("click", () => {
-        if (allCollapsed) view.collapsedGroupIds.clear();
-        else for (const eco of catalog.ecosystems) view.collapsedGroupIds.add(eco.id);
-        this.#persistViewPreferences();
-        this.#renderRail();
-      });
-      ecoBar.append(el("span", "", l("Nav.Ecosystems")), toggleAll);
-      body.append(ecoBar);
-
-      for (const eco of catalog.ecosystems) {
-        const count = view.mode === "settings" ? eco.settingCount + eco.menuCount : eco.keybindingCount;
-        if (count === 0) continue;
-        const collapsed = view.collapsedGroupIds.has(eco.id);
-        const ecoKey = `eco:${eco.id}`;
-        const wrap = el("div", "cl-eco-group");
-        const head = el("div", "cl-eco-group__head");
-        const expBtn = el("button", "cl-eco-group__toggle");
-        expBtn.type = "button";
-        expBtn.dataset.action = "toggle-ecosystem";
-        expBtn.dataset.ecoId = eco.id;
-        expBtn.append(ic(collapsed ? "fa-solid fa-caret-right" : "fa-solid fa-caret-down"));
-        expBtn.addEventListener("click", () => {
-          if (view.collapsedGroupIds.has(eco.id)) view.collapsedGroupIds.delete(eco.id);
-          else view.collapsedGroupIds.add(eco.id);
-          this.#persistViewPreferences();
-          this.#renderRail();
-        });
-
-        const ecoLabel = ecosystemLabel(eco);
-
-        const ecoNavItem = this.#buildNavItem({
-          id: ecoKey,
-          label: ecoLabel,
-          icon: eco.kind === "ecosystem" ? "fa-solid fa-diagram-project" : (eco.kind === "library" ? "fa-solid fa-book" : "fa-solid fa-cubes"),
-          count,
-          modCount: view.mode === "settings" ? eco.modifiedSettingCount : eco.modifiedKeybindingCount,
-          conflictCount: view.mode === "keybindings" ? eco.conflictCount : 0,
-          active: view.selectedNavId === ecoKey,
-          onClick: () => this.#selectNav(ecoKey, null)
-        });
-        head.append(expBtn, ecoNavItem);
-        wrap.append(head);
-
-        const membersBox = el("div", "cl-eco-members");
-        membersBox.hidden = collapsed;
-        for (const member of eco.members) {
-          const mCount = view.mode === "settings" ? member.settingCount + member.menuCount : member.keybindingCount;
-          if (mCount === 0) continue;
-          const memberKey = `src:${member.id}`;
-          const memberBtn = this.#buildNavItem({
-            id: memberKey,
-            label: member.title,
-            icon: member.depth > 0 ? "fa-solid fa-plug" : "fa-solid fa-cube",
-            count: mCount,
-            modCount: view.mode === "settings" ? member.modifiedSettingCount : member.modifiedKeybindingCount,
-            conflictCount: view.mode === "keybindings" ? member.conflictCount : 0,
-            active: view.selectedNavId === memberKey,
-            onClick: () => this.#selectNav(memberKey, {kind: "source", id: member.id, namespace: member.id})
-          });
-          memberBtn.classList.add("cl-nav-item--nested");
-          memberBtn.style.setProperty("--depth", String(Math.min(3, member.depth)));
-          membersBox.append(memberBtn);
-        }
-        wrap.append(membersBox);
-        body.append(wrap);
-      }
-    } else if (view.navView === "sources") {
-      const visible = this.#getVisibleSources();
-      const hiddenCount = Math.max(0, catalog.sourcesList.length - visible.length);
-      for (const src of visible) {
-        const count = view.mode === "settings" ? src.totalVisibleSettingsMode : src.totalVisibleKeybindingsMode;
-        const modCount = view.mode === "settings" ? src.modifiedSettingCount : src.modifiedKeybindingCount;
-        const conflictCount = view.mode === "keybindings"
-          ? catalog.keybindingsList.filter(kb => kb.namespace === src.id && (liveConflicts.conflictKeysByAction.get(kb.id)?.length ?? 0) > 0).length
-          : 0;
-        const label = src.kind === "core" ? l("Source.Core") : src.title;
-        body.append(this.#buildNavItem({
-          id: src.id,
-          label,
-          icon: src.kind === "core" ? "fa-solid fa-gear" : (src.kind === "system" ? "fa-solid fa-dragon" : "fa-solid fa-cube"),
-          count,
-          modCount,
-          conflictCount,
-          active: view.selectedNavId === src.id,
-          onClick: () => this.#selectNav(src.id, {kind: "source", id: src.id, namespace: src.id})
-        }));
-      }
-      if (hiddenCount > 0) {
-        const note = el("div", "cl-rail__section-title", t("Nav.HiddenEmpty", {count: hiddenCount}));
-        body.append(note);
-      }
-    } else {
-      const buckets = this.#getActiveBuckets();
-      for (const bucket of buckets) {
-        let count = bucket.count;
-        if (bucket.id === "conflicts") {
-          count = catalog.keybindingsList.filter(kb => (liveConflicts.conflictKeysByAction.get(kb.id)?.length ?? 0) > 0).length;
-        }
-        body.append(this.#buildNavItem({
-          id: bucket.id,
-          label: l(bucket.labelKey),
-          icon: bucket.icon || "fa-solid fa-star",
-          count,
-          modCount: 0,
-          conflictCount: bucket.id === "conflicts" ? count : 0,
-          hideTotalCount: bucket.id === "conflicts",
-          active: view.selectedNavId === bucket.id,
-          onClick: () => this.#selectNav(bucket.id, null)
-        }));
-      }
-    }
-
-    this.#railEl.replaceChildren(tabs, body);
-  }
-
-  /**
-   * @param {{
-   *   id: string,
-   *   label: string,
-   *   icon: string,
-   *   count: number,
-   *   modCount: number,
-   *   conflictCount: number,
-   *   hideTotalCount?: boolean,
-   *   active: boolean,
-   *   onClick: () => void
-   * }} spec
-   * @returns {HTMLButtonElement}
-   */
-  #buildNavItem(spec) {
-    const item = el("button", `cl-nav-item${spec.active ? " is-active" : ""}`);
-    item.type = "button";
-    item.dataset.navId = spec.id;
-    item.append(
-      ic(`cl-nav-item__icon ${spec.icon}`),
-      el("span", "cl-nav-item__label", spec.label)
-    );
-    const badges = el("span", "cl-nav-item__badges");
-    if (spec.conflictCount > 0) {
-      badges.append(el("span", "cl-pill-count cl-pill-count--conflict", spec.conflictCount));
-    }
-    if (spec.modCount > 0) {
-      badges.append(el("span", "cl-pill-count cl-pill-count--mod", spec.modCount));
-    }
-    if (!spec.hideTotalCount || (spec.conflictCount === 0 && spec.modCount === 0)) {
-      badges.append(el("span", "cl-pill-count", spec.count));
-    }
-    item.append(badges);
-    item.addEventListener("click", spec.onClick);
-    return item;
-  }
-
-  /**
-   * @param {string} navId
-   * @param {WorkbenchAnchor | null} anchor
-   */
-  #selectNav(navId, anchor) {
-    const view = this.#requireView();
-    view.selectedNavId = navId;
-    if (anchor) view.anchor = anchor;
-    // Selecting a nav item exits search query if user was inspecting search results.
-    if (view.query.trim()) {
-      view.query = "";
-      view.activeMatchIndex = -1;
+    /** @type {PageVisibility} */
+    const vis = {
+      active: hasQuery || hasFilter,
+      hasQuery,
+      items: new Map(),
+      total: 0,
+      weakCount: 0,
+      matchOrder: [],
+      sectionCounts: new Map()
+    };
+    if (!vis.active) {
       this.#lastSearchResult = null;
-      this.#renderCommandbar();
+      return vis;
     }
-    this.#persistViewPreferences();
-    this.#renderRail();
-    this.#renderMain();
-  }
 
-  /* -------------------------------------------------------------------------- */
-  /*  Main Content Pane                                                         */
-  /* -------------------------------------------------------------------------- */
+    /** @type {SearchResult} */
+    let res;
+    if (view.mode === "settings") {
+      res = searchCatalog(catalog, {mode: "settings", query: view.query, settingsFilter: view.settingsFilter});
+    } else {
+      const f = view.keybindingsFilter;
+      res = searchCatalog(catalog, {
+        mode: "keybindings",
+        query: view.query,
+        keybindingsFilter: {...f, conflictsOnly: false, modifiedOnly: false, unboundOnly: false}
+      });
+      res = {
+        ...res,
+        items: res.items.filter(item => {
+          const kb = /** @type {KeybindingRecord} */ (item.record);
+          const eff = getEffectiveKeybindings(this.#plan, kb);
+          /** @type {KeybindingRecord} */
+          const overlaid = {
+            ...kb,
+            hasConflict: (liveConflicts.conflictKeysByAction.get(kb.id)?.length ?? 0) > 0,
+            isUnbound: kb.uneditable.length === 0 && eff.length === 0,
+            isModified: kb.isModified || this.#plan.keybindings.has(kb.id)
+          };
+          return matchesKeybindingsFilter(overlaid, f);
+        })
+      };
+    }
+    this.#lastSearchResult = res;
+
+    const strong = res.items.filter(item => item.tier === "strong");
+    const showWeak = view.showWeakMatches || strong.length === 0;
+    const shown = showWeak ? res.items : strong;
+    vis.weakCount = res.items.length - shown.length;
+    vis.total = shown.length;
+    for (const item of shown) vis.items.set(item.id, item);
+
+    for (const section of outline.sections) {
+      const ids = view.mode === "settings" ? [...section.menuIds, ...section.settingIds] : section.keybindingIds;
+      let count = 0;
+      for (const id of ids) {
+        const item = vis.items.get(id);
+        if (!item) continue;
+        vis.matchOrder.push({kind: item.kind, id, sectionId: section.id});
+        count++;
+      }
+      vis.sectionCounts.set(section.id, count);
+    }
+    return vis;
+  }
 
   #renderMain() {
     if (!this.#mainEl) return;
@@ -1644,8 +1561,9 @@ export class ConfigLensApp extends BaseApplicationV2 {
     /** @type {HTMLElement[]} */
     const nodes = [];
 
-    // 1. Key-Capture Reverse Lookup active or showing captured results
+    // Key-capture reverse lookup replaces the page with its ranked result list.
     if (view.keyCaptureSearch || view.capturedSearchCombo) {
+      this.#visibility = null;
       nodes.push(this.#buildKeyLookupPanel());
       if (view.capturedSearchCombo && this.#keyLookupResult) {
         if (!this.#keyLookupResult.matches.length) {
@@ -1667,377 +1585,253 @@ export class ConfigLensApp extends BaseApplicationV2 {
           }
           nodes.push(list);
         }
-        this.#mainEl.replaceChildren(...nodes);
-        return;
       }
-    }
-
-    // 2. Global Text Search OR active filter chips with global search
-    const hasQuery = view.query.trim().length > 0;
-    const hasFilter = view.mode === "settings"
-      ? hasActiveSettingsFilter(view.settingsFilter)
-      : hasActiveKeybindingsFilter(view.keybindingsFilter);
-
-    if (hasQuery) {
-      const searchRes = searchCatalog(catalog, {
-        mode: view.mode,
-        query: view.query,
-        settingsFilter: view.settingsFilter,
-        keybindingsFilter: view.keybindingsFilter,
-        groupBy: view.navView === "domains" ? "domain" : "source"
-      });
-      this.#lastSearchResult = searchRes;
-      if (view.activeMatchIndex >= searchRes.items.length) {
-        view.activeMatchIndex = searchRes.items.length > 0 ? 0 : -1;
-      }
-      this.#syncSearchNavChrome();
-      nodes.push(this.#buildSearchBanner(searchRes));
-
-      if (!searchRes.items.length) {
-        const empty = this.#buildEmptyState("fa-solid fa-magnifying-glass", l("Search.NoResults"));
-        if (hasFilter) {
-          const clr = btn({label: l("Search.ClearFilters"), className: "cl-btn"});
-          clr.addEventListener("click", () => {
-            view.settingsFilter = createDefaultSettingsFilter();
-            view.keybindingsFilter = createDefaultKeybindingsFilter();
-            this.#renderCommandbar();
-            this.#renderMain();
-          });
-          empty.append(clr);
-        }
-        nodes.push(empty);
-      } else {
-        const list = el("div", "cl-list");
-        searchRes.items.forEach((item, idx) => {
-          const isActiveMatch = idx === view.activeMatchIndex;
-          if (item.kind === "menu") {
-            const card = this.#buildMenuCard(/** @type {MenuRecord} */ (item.record), {
-              searchItem: item,
-              showSource: true,
-              showLocate: true
-            });
-            if (isActiveMatch) card.classList.add("is-match-active");
-            list.append(card);
-          } else if (item.kind === "setting") {
-            const row = this.#buildSettingRow(/** @type {SettingRecord} */ (item.record), {
-              searchItem: item,
-              showSource: true,
-              showLocate: true
-            });
-            if (isActiveMatch) row.classList.add("is-match-active");
-            list.append(row);
-          } else {
-            const row = this.#buildKeybindingRow(/** @type {KeybindingRecord} */ (item.record), liveConflicts, {
-              searchItem: item,
-              showSource: true,
-              showLocate: true
-            });
-            if (isActiveMatch) row.classList.add("is-match-active");
-            list.append(row);
-          }
-        });
-        nodes.push(list);
-      }
-
       this.#mainEl.replaceChildren(...nodes);
+      dismissDetachedTooltip();
       return;
     }
 
-    this.#lastSearchResult = null;
-    this.#syncSearchNavChrome();
-
-    // 3. Special "Recent Changes" bucket in Favorites & Status view
-    if (view.navView === "favorites" && view.selectedNavId === "recent") {
-      nodes.push(this.#buildRecentChangesView());
-      this.#mainEl.replaceChildren(...nodes);
-      return;
+    const outline = this.#getOutline();
+    const vis = this.#computeVisibility(outline, liveConflicts);
+    this.#visibility = vis;
+    if (vis.matchOrder.length === 0) {
+      view.activeMatchIndex = -1;
+    } else if (view.activeMatchIndex >= vis.matchOrder.length || view.activeMatchIndex < 0) {
+      view.activeMatchIndex = vis.hasQuery ? 0 : -1;
     }
 
-    // 4. Standard Nav View Content (Domains, Ecosystems, Sources, Favorites buckets)
-    const section = this.#resolveNavSection(liveConflicts);
-    nodes.push(this.#buildSectionHeader(section));
+    if (vis.active) nodes.push(this.#buildResultsBanner(vis));
+    if (view.mode === "keybindings" && view.keybindingsFilter.conflictsOnly) {
+      const overview = this.#buildConflictOverview(liveConflicts, vis);
+      if (overview) nodes.push(overview);
+    }
 
-    if (view.mode === "settings") {
-      // Apply active settings filter chips
-      let menus = section.menus;
-      let settings = section.settings;
+    const page = el("div", "cl-page");
+    for (const group of outline.groups) {
+      const sections = group.sectionIds
+        .map(id => this.#sectionById.get(id))
+        .filter(/** @returns {s is PageSection} */ s => Boolean(s))
+        .filter(s => !vis.active || (vis.sectionCounts.get(s.id) ?? 0) > 0);
+      if (!sections.length) continue;
+      if (group.kind !== "all") page.append(this.#buildGroupHeading(group, sections, vis));
+      for (const section of sections) {
+        page.append(this.#buildSection(section, vis, liveConflicts));
+      }
+    }
+
+    if (!page.childElementCount) {
+      const empty = vis.active
+        ? this.#buildEmptyState("fa-solid fa-magnifying-glass", l("Search.NoResults"))
+        : this.#buildEmptyState(
+          view.mode === "settings" ? "fa-solid fa-sliders" : "fa-solid fa-keyboard",
+          view.mode === "settings" ? l("Setting.NoSettings") : l("Keybinding.NoKeybindings")
+        );
+      const hasFilter = view.mode === "settings"
+        ? hasActiveSettingsFilter(view.settingsFilter)
+        : hasActiveKeybindingsFilter(view.keybindingsFilter);
       if (hasFilter) {
-        menus = menus.filter(m => matchesSettingsFilter(m, view.settingsFilter));
-        settings = settings.filter(s => matchesSettingsFilter(s, view.settingsFilter));
-        // If current narrow nav section has 0 matches under active filter chips, fall back to global matches.
-        if (menus.length === 0 && settings.length === 0) {
-          const globalRes = searchCatalog(catalog, {
-            mode: "settings",
-            query: "",
-            settingsFilter: view.settingsFilter
-          });
-          menus = globalRes.items.filter(i => i.kind === "menu").map(i => /** @type {MenuRecord} */ (i.record));
-          settings = globalRes.items.filter(i => i.kind === "setting").map(i => /** @type {SettingRecord} */ (i.record));
-          section.showSourceBadges = true;
-        }
+        const clr = btn({label: l("Search.ClearFilters"), className: "cl-btn"});
+        clr.addEventListener("click", () => this.#resetFilters());
+        empty.append(clr);
       }
-
-      // Prominent Submenu Cards section
-      if (menus.length > 0) {
-        const menuBlock = el("section", "cl-section-block");
-        const head = el("div", "cl-section-block__head");
-        head.append(el("h4", "cl-section-block__title", `${l("Menu.SectionTitle")} (${menus.length})`));
-        const grid = el("div", "cl-menus-grid");
-        for (const menu of menus) {
-          grid.append(this.#buildMenuCard(menu, {
-            showSource: section.showSourceBadges,
-            showLocate: section.showSourceBadges
-          }));
-        }
-        menuBlock.append(head, grid);
-        nodes.push(menuBlock);
-      }
-
-      // Settings rows
-      if (settings.length > 0) {
-        const list = el("div", "cl-list");
-        for (const setting of settings) {
-          list.append(this.#buildSettingRow(setting, {
-            showSource: section.showSourceBadges,
-            showLocate: section.showSourceBadges
-          }));
-        }
-        nodes.push(list);
-      } else if (menus.length === 0) {
-        nodes.push(this.#buildEmptyState(
-          "fa-solid fa-sliders",
-          section.isCustomGroup ? l("CustomGroup.Empty") : l("Setting.NoSettings")
-        ));
-      }
-
-      // Collapsible Per-Module Keybindings section inside single-source view (DESIGN.md §3)
-      if (section.sourceModuleId && !view.settingsFilter.menusOnly) {
-        const modKbs = catalog.keybindingsList.filter(kb => kb.namespace === section.sourceModuleId);
-        if (modKbs.length > 0) {
-          nodes.push(this.#buildEmbeddedModuleKeybindings(section.sourceModuleId, modKbs, liveConflicts));
-        }
-      }
+      nodes.push(empty);
     } else {
-      // Keybindings Mode
-      let kbs = section.keybindings;
-      if (hasFilter) {
-        // Use live conflicts when filtering conflictsOnly!
-        const kbMatchesFilter = /** @param {KeybindingRecord} kb */ kb => {
-          const eff = getEffectiveKeybindings(this.#plan, kb);
-          const hasLiveConflict = (liveConflicts.conflictKeysByAction.get(kb.id)?.length ?? 0) > 0;
-          /** @type {KeybindingRecord} */
-          const overlaid = {
-            ...kb,
-            hasConflict: hasLiveConflict,
-            isUnbound: kb.uneditable.length === 0 && eff.length === 0,
-            isModified: kb.isModified || this.#plan.keybindings.has(kb.id)
-          };
-          return matchesKeybindingsFilter(overlaid, view.keybindingsFilter);
-        };
-        kbs = kbs.filter(kbMatchesFilter);
-        if (kbs.length === 0) {
-          kbs = catalog.keybindingsList.filter(kbMatchesFilter);
-          section.showSourceBadges = true;
-        }
-      }
-
-      if (kbs.length > 0) {
-        const list = el("div", "cl-list");
-        for (const kb of kbs) {
-          list.append(this.#buildKeybindingRow(kb, liveConflicts, {
-            showSource: section.showSourceBadges,
-            showLocate: section.showSourceBadges
-          }));
-        }
-        nodes.push(list);
-      } else {
-        nodes.push(this.#buildEmptyState("fa-solid fa-keyboard", l("Keybinding.NoKeybindings")));
-      }
+      nodes.push(page);
     }
 
     this.#mainEl.replaceChildren(...nodes);
+    dismissDetachedTooltip();
+    this.#syncSearchNavChrome();
+    this.#updateScrollSpy();
   }
 
   /**
-   * Resolve the settings, menus, and keybindings belonging to the currently selected nav item.
-   * @param {ReturnType<typeof detectKeybindingConflicts>} liveConflicts
+   * @param {PageVisibility} vis
    */
-  #resolveNavSection(liveConflicts) {
-    const catalog = this.#requireCatalog();
+  #buildResultsBanner(vis) {
     const view = this.#requireView();
+    const banner = el("div", "cl-search-banner");
+    const top = el("div", "cl-search-banner__top");
+    const summaryText = vis.total === 1 ? l("Search.SummaryOne") : t("Search.Summary", {count: vis.total});
+    top.append(el("strong", "", summaryText));
 
-    /** @type {{
-     *   title: string,
-     *   subtitle: string,
-     *   settings: SettingRecord[],
-     *   menus: MenuRecord[],
-     *   keybindings: KeybindingRecord[],
-     *   showSourceBadges: boolean,
-     *   sourceModuleId: string | null,
-     *   domainId: string | null,
-     *   isCustomGroup: boolean,
-     *   customGroupId: string | null
-     * }} */
-    const result = {
-      title: l("Title"),
-      subtitle: "",
-      settings: [],
-      menus: [],
-      keybindings: [],
-      showSourceBadges: true,
-      sourceModuleId: null,
-      domainId: null,
-      isCustomGroup: false,
-      customGroupId: null
-    };
-
-    if (view.navView === "domains") {
-      const domain = catalog.domains.find(d => d.id === view.selectedNavId) ?? catalog.domains[0];
-      if (!domain) return result;
-      result.title = domainTitle(domain);
-      result.domainId = domain.id;
-      result.isCustomGroup = domain.isCustom;
-      result.customGroupId = domain.isCustom ? domain.id : null;
-      result.settings = domain.settingIds.map(id => catalog.settings.get(id)).filter(/** @returns {x is SettingRecord} */ x => Boolean(x));
-      result.menus = domain.menuIds.map(id => catalog.menus.get(id)).filter(/** @returns {x is MenuRecord} */ x => Boolean(x));
-      result.keybindings = domain.keybindingIds.map(id => catalog.keybindings.get(id)).filter(/** @returns {x is KeybindingRecord} */ x => Boolean(x));
-      result.subtitle = view.mode === "settings"
-        ? `${t("Source.SettingsCount", {count: result.settings.length})} · ${t("Source.MenusCount", {count: result.menus.length})}`
-        : t("Source.KeybindingsCount", {count: result.keybindings.length});
-      return result;
+    const actions = el("div", "cl-search-banner__actions");
+    if (vis.weakCount > 0 || (view.showWeakMatches && vis.hasQuery)) {
+      const weakBtn = btn({
+        action: "toggle-weak-matches",
+        label: view.showWeakMatches ? l("Search.HideWeak") : t("Search.ShowWeak", {count: vis.weakCount}),
+        className: "cl-btn cl-btn--quiet cl-btn--xs",
+        pressed: view.showWeakMatches
+      });
+      weakBtn.addEventListener("click", () => {
+        view.showWeakMatches = !view.showWeakMatches;
+        this.#renderPage();
+      });
+      actions.append(weakBtn);
     }
-
-    if (view.navView === "ecosystems") {
-      const sel = view.selectedNavId ?? "";
-      if (sel.startsWith("src:")) {
-        const modId = sel.slice(4);
-        const src = catalog.sources.get(modId);
-        result.title = src ? (src.kind === "core" ? l("Source.Core") : src.title) : modId;
-        result.sourceModuleId = modId;
-        result.showSourceBadges = false;
-        result.settings = catalog.settingsList.filter(s => s.namespace === modId);
-        result.menus = catalog.menusList.filter(m => m.namespace === modId);
-        result.keybindings = catalog.keybindingsList.filter(kb => kb.namespace === modId);
-        result.subtitle = src?.version ? `v${src.version}` : modId;
-        return result;
-      }
-      const ecoId = sel.startsWith("eco:") ? sel.slice(4) : sel;
-      const eco = catalog.ecosystems.find(e => e.id === ecoId) ?? catalog.ecosystems[0];
-      if (!eco) return result;
-      const memberIds = new Set(eco.members.map(m => m.id));
-      result.title = ecosystemLabel(eco);
-      result.subtitle = t("Ecosystem.Extensions", {count: eco.members.length});
-      result.settings = catalog.settingsList.filter(s => memberIds.has(s.namespace));
-      result.menus = catalog.menusList.filter(m => memberIds.has(m.namespace));
-      result.keybindings = catalog.keybindingsList.filter(kb => memberIds.has(kb.namespace));
-      if (eco.members.length === 1) {
-        result.sourceModuleId = eco.members[0].id;
-        result.showSourceBadges = false;
-      }
-      return result;
+    if (vis.hasQuery) {
+      const clearBtn = btn({
+        action: "banner-clear-search",
+        iconClass: "fa-solid fa-xmark",
+        label: l("Search.Clear"),
+        className: "cl-btn cl-btn--quiet cl-btn--xs"
+      });
+      clearBtn.addEventListener("click", () => this.#clearSearchPreservingAnchor());
+      actions.append(clearBtn);
     }
-
-    if (view.navView === "sources") {
-      const modId = view.selectedNavId ?? "";
-      const src = catalog.sources.get(modId);
-      result.title = src ? (src.kind === "core" ? l("Source.Core") : src.title) : modId;
-      result.sourceModuleId = modId || null;
-      result.showSourceBadges = false;
-      result.settings = catalog.settingsList.filter(s => s.namespace === modId);
-      result.menus = catalog.menusList.filter(m => m.namespace === modId);
-      result.keybindings = catalog.keybindingsList.filter(kb => kb.namespace === modId);
-      const parts = [];
-      if (src?.version) parts.push(`v${src.version}`);
-      parts.push(t("Source.SettingsCount", {count: result.settings.length}));
-      if (result.menus.length) parts.push(t("Source.MenusCount", {count: result.menus.length}));
-      if (result.keybindings.length) parts.push(t("Source.KeybindingsCount", {count: result.keybindings.length}));
-      result.subtitle = parts.join(" · ");
-      return result;
-    }
-
-    // Favorites & Status buckets
-    const bucketId = view.selectedNavId ?? "starred";
-    const bucket = this.#getActiveBuckets().find(b => b.id === bucketId);
-    result.title = bucket ? l(bucket.labelKey) : l("Nav.Favorites");
-    if (view.mode === "settings") {
-      if (bucketId === "starred") {
-        result.settings = catalog.settingsList.filter(s => s.starred);
-        result.menus = catalog.menusList.filter(m => m.starred);
-      } else if (bucketId === "modified") {
-        result.settings = catalog.settingsList.filter(s => s.isModified || this.#plan.settings.has(s.id));
-      } else if (bucketId === "reload") {
-        result.settings = catalog.settingsList.filter(s => s.requiresReload);
-      }
-    } else {
-      if (bucketId === "conflicts") {
-        result.keybindings = catalog.keybindingsList.filter(kb => (liveConflicts.conflictKeysByAction.get(kb.id)?.length ?? 0) > 0);
-      } else if (bucketId === "modified") {
-        result.keybindings = catalog.keybindingsList.filter(kb => kb.isModified || this.#plan.keybindings.has(kb.id));
-      } else if (bucketId === "starred") {
-        result.keybindings = catalog.keybindingsList.filter(kb => kb.starred);
-      }
-    }
-    return result;
+    top.append(actions);
+    banner.append(top);
+    return banner;
   }
 
   /**
-   * @param {{
-   *   title: string,
-   *   subtitle: string,
-   *   settings: SettingRecord[],
-   *   menus: MenuRecord[],
-   *   keybindings: KeybindingRecord[],
-   *   showSourceBadges: boolean,
-   *   sourceModuleId: string | null,
-   *   domainId: string | null,
-   *   isCustomGroup: boolean,
-   *   customGroupId: string | null
-   * }} section
+   * @param {PageGroup} group
+   * @param {PageSection[]} sections
+   * @param {PageVisibility} vis
    */
-  #buildSectionHeader(section) {
-    const header = el("div", "cl-view-header");
-    const titles = el("div", "cl-view-header__titles");
-    titles.append(el("h3", "cl-view-header__title", section.title));
-    if (section.subtitle) {
-      titles.append(el("div", "cl-view-header__sub", section.subtitle));
-    }
+  #buildGroupHeading(group, sections, vis) {
+    const heading = el("div", "cl-group-heading");
+    heading.dataset.groupId = group.id;
+    const title = el("h2", "cl-group-heading__title");
+    title.append(ic(group.icon || "fa-solid fa-folder"), el("span", "", this.#groupTitle(group)));
+    heading.append(title);
+    const count = vis.active
+      ? t("Section.HitsCount", {count: sections.reduce((sum, s) => sum + (vis.sectionCounts.get(s.id) ?? 0), 0)})
+      : t("Section.ModulesCount", {count: sections.length});
+    heading.append(el("span", "cl-group-heading__meta", count));
 
-    const actions = el("div", "cl-view-header__actions");
-    const siblings = getSiblingIntegrations();
-
-    // Custom group management actions (rename / delete)
-    if (section.isCustomGroup && section.customGroupId) {
-      const groupId = section.customGroupId;
+    if (group.kind === "custom") {
+      const actions = el("div", "cl-group-heading__actions");
       const renameBtn = btn({
         action: "rename-custom-group",
         iconClass: "fa-solid fa-pen",
-        label: l("CustomGroup.Rename"),
-        className: "cl-btn cl-btn--quiet cl-btn--xs"
+        tooltip: l("CustomGroup.Rename"),
+        className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
       });
       renameBtn.addEventListener("click", () => {
-        void this.#promptRenameCustomGroup(groupId);
+        void this.#promptRenameCustomGroup(group.id);
       });
       const delBtn = btn({
         action: "delete-custom-group",
         iconClass: "fa-solid fa-trash",
-        label: l("CustomGroup.Delete"),
-        className: "cl-btn cl-btn--danger cl-btn--xs"
+        tooltip: l("CustomGroup.Delete"),
+        className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
       });
-      delBtn.addEventListener("click", () => {
-        this.#deleteCustomGroup(groupId);
-      });
+      delBtn.addEventListener("click", () => this.#deleteCustomGroup(group.id));
       actions.append(renameBtn, delBtn);
+      heading.append(actions);
     }
+    return heading;
+  }
 
-    // Optional sibling module jumps (silently hidden when absent)
-    if (section.sourceModuleId && section.sourceModuleId !== "core") {
-      const modId = section.sourceModuleId;
+  /**
+   * @param {PageSection} section
+   * @param {PageVisibility} vis
+   * @param {ReturnType<typeof detectKeybindingConflicts>} liveConflicts
+   */
+  #buildSection(section, vis, liveConflicts) {
+    const catalog = this.#requireCatalog();
+    const view = this.#requireView();
+    const collapsed = !vis.active && view.collapsedSections.has(`${view.mode}:${section.id}`);
+    const wrap = el("section", `cl-section${collapsed ? " is-collapsed" : ""}`);
+    wrap.dataset.sectionId = section.id;
+    wrap.dataset.namespace = section.namespace;
+    wrap.append(this.#buildSectionHeader(section, vis, collapsed, liveConflicts));
+
+    const body = el("div", "cl-section__body");
+    body.hidden = collapsed;
+    if (!collapsed) {
+      const activeId = vis.matchOrder[view.activeMatchIndex]?.id ?? null;
+      /** @param {string} id */
+      const shows = id => !vis.active || vis.items.has(id);
+      /** @param {HTMLElement} row @param {string} id */
+      const markActive = (row, id) => {
+        if (id === activeId) row.classList.add("is-match-active");
+        return row;
+      };
+
+      if (view.mode === "settings") {
+        for (const id of section.menuIds) {
+          const menu = catalog.menus.get(id);
+          if (menu && shows(id)) body.append(markActive(this.#buildMenuRow(menu, {searchItem: vis.items.get(id)}), id));
+        }
+        for (const id of section.settingIds) {
+          const setting = catalog.settings.get(id);
+          if (setting && shows(id)) body.append(markActive(this.#buildSettingRow(setting, {searchItem: vis.items.get(id)}), id));
+        }
+        if (!vis.active && section.keybindingIds.length > 0) {
+          body.append(this.#buildEmbeddedKeybindings(section, liveConflicts));
+        }
+      } else {
+        for (const id of section.keybindingIds) {
+          const kb = catalog.keybindings.get(id);
+          if (kb && shows(id)) body.append(markActive(this.#buildKeybindingRow(kb, liveConflicts, {searchItem: vis.items.get(id)}), id));
+        }
+      }
+    }
+    wrap.append(body);
+    return wrap;
+  }
+
+  /**
+   * @param {PageSection} section
+   * @param {PageVisibility | null} vis
+   * @param {boolean} collapsed
+   * @param {ReturnType<typeof detectKeybindingConflicts>} liveConflicts
+   */
+  #buildSectionHeader(section, vis, collapsed, liveConflicts) {
+    const view = this.#requireView();
+    const header = el("header", "cl-section__head");
+
+    const toggle = el("button", "cl-section__toggle");
+    toggle.type = "button";
+    toggle.dataset.action = "toggle-section";
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    toggle.disabled = Boolean(vis?.active);
+    toggle.append(
+      ic(collapsed ? "fa-solid fa-chevron-right" : "fa-solid fa-chevron-down"),
+      el("h3", "cl-section__title", this.#sectionTitle(section))
+    );
+    toggle.addEventListener("click", () => this.#toggleSection(section.id));
+    header.append(toggle);
+
+    const stats = this.#sectionStats(section, liveConflicts);
+    const meta = el("div", "cl-section__meta");
+    if (vis?.active) {
+      meta.append(el("span", "", t("Section.HitsCount", {count: vis.sectionCounts.get(section.id) ?? 0})));
+    } else if (view.mode === "settings") {
+      const parts = [t("Source.SettingsCount", {count: section.settingIds.length})];
+      if (section.menuIds.length) parts.push(t("Source.MenusCount", {count: section.menuIds.length}));
+      meta.append(el("span", "", parts.join(" · ")));
+    } else {
+      meta.append(el("span", "", t("Source.KeybindingsCount", {count: section.keybindingIds.length})));
+    }
+    if (stats.modified > 0) meta.append(el("span", "cl-badge cl-badge--modified", t("Section.ModifiedCount", {count: stats.modified})));
+    if (stats.conflicts > 0) meta.append(el("span", "cl-badge cl-badge--conflict", t("Section.ConflictCount", {count: stats.conflicts})));
+    header.append(meta);
+
+    const actions = el("div", "cl-section__actions");
+    if (view.arrangement === "domain" && section.sourceKind === "module" && section.domainPart === null) {
+      const moveBtn = btn({
+        action: "move-module-domain",
+        iconClass: "fa-solid fa-folder-tree",
+        tooltip: l("Section.MoveDomain"),
+        className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
+      });
+      moveBtn.addEventListener("click", () => {
+        void this.#promptMoveModuleDomain(section);
+      });
+      actions.append(moveBtn);
+    }
+    const siblings = getSiblingIntegrations();
+    if (section.sourceKind === "module") {
+      const modId = section.namespace;
       if (siblings.hasModManager) {
         const mmBtn = btn({
           action: "jump-mod-manager",
           iconClass: "fa-solid fa-diagram-project",
-          label: l("Integration.OpenModManager"),
-          className: "cl-btn cl-btn--quiet cl-btn--xs"
+          tooltip: l("Integration.OpenModManager"),
+          className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
         });
         mmBtn.addEventListener("click", () => {
           void siblings.openModManager(modId);
@@ -2048,73 +1842,42 @@ export class ConfigLensApp extends BaseApplicationV2 {
         const rmBtn = btn({
           action: "jump-runtime-monitor",
           iconClass: "fa-solid fa-gauge-high",
-          label: l("Integration.OpenRuntimeMonitor"),
-          className: "cl-btn cl-btn--quiet cl-btn--xs"
+          tooltip: l("Integration.OpenRuntimeMonitor"),
+          className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
         });
         rmBtn.addEventListener("click", () => {
           void siblings.openRuntimeMonitor({moduleId: modId, tab: "hooks"});
         });
         actions.append(rmBtn);
       }
-    } else if (section.domainId === "performance-rendering" && siblings.hasRuntimeMonitor) {
-      const rmBtn = btn({
-        action: "jump-runtime-monitor-canvas",
-        iconClass: "fa-solid fa-gauge-high",
-        label: l("Integration.OpenRuntimeMonitor"),
-        className: "cl-btn cl-btn--quiet cl-btn--xs"
-      });
-      rmBtn.addEventListener("click", () => {
-        void siblings.openRuntimeMonitor({tab: "canvas"});
-      });
-      actions.append(rmBtn);
     }
-
-    header.append(titles, actions);
+    if (actions.childElementCount) header.append(actions);
     return header;
   }
 
+  /** @param {string} sectionId */
+  #toggleSection(sectionId) {
+    const view = this.#requireView();
+    const key = `${view.mode}:${sectionId}`;
+    if (view.collapsedSections.has(key)) view.collapsedSections.delete(key);
+    else view.collapsedSections.add(key);
+    this.#persistViewPreferences();
+    this.#refreshSection(sectionId);
+  }
+
   /**
-   * @param {SearchResult} searchRes
+   * Rebuild one section in place, keeping the page scroll position.
+   * @param {string} sectionId
    */
-  #buildSearchBanner(searchRes) {
-    const banner = el("div", "cl-search-banner");
-    const top = el("div", "cl-search-banner__top");
-    const summaryText = searchRes.total === 1
-      ? l("Search.SummaryOne")
-      : t("Search.Summary", {count: searchRes.total, groups: searchRes.distribution.length});
-    top.append(el("strong", "", summaryText));
-
-    const clearBtn = btn({
-      action: "banner-clear-search",
-      iconClass: "fa-solid fa-xmark",
-      label: l("Search.Clear"),
-      className: "cl-btn cl-btn--quiet cl-btn--xs"
-    });
-    clearBtn.addEventListener("click", () => this.#clearSearchPreservingAnchor());
-    top.append(clearBtn);
-    banner.append(top);
-
-    if (searchRes.distribution.length > 0) {
-      const dist = el("div", "cl-search-dist");
-      for (const group of searchRes.distribution.slice(0, 12)) {
-        const chip = el("button", "cl-dist-chip", `${group.label} (${group.count})`);
-        chip.type = "button";
-        chip.addEventListener("click", () => {
-          const idx = searchRes.items.findIndex(item => item.namespace === group.groupId || item.domainId === group.groupId);
-          if (idx >= 0) {
-            this.#requireView().activeMatchIndex = idx;
-            this.#updateAnchorFromSearchItem(searchRes.items[idx]);
-            this.#syncSearchNavChrome();
-            this.#renderMain();
-            this.#scrollToActiveMatch();
-          }
-        });
-        dist.append(chip);
-      }
-      banner.append(dist);
+  #refreshSection(sectionId) {
+    const section = this.#sectionById.get(sectionId);
+    const current = this.#findSectionEl(sectionId);
+    if (!section || !current || !this.#visibility) {
+      this.#renderMain();
+      return;
     }
-
-    return banner;
+    current.replaceWith(this.#buildSection(section, this.#visibility, this.#getLiveConflicts()));
+    this.#updateScrollSpy();
   }
 
   #buildKeyLookupPanel() {
@@ -2167,105 +1930,101 @@ export class ConfigLensApp extends BaseApplicationV2 {
   }
 
   /* -------------------------------------------------------------------------- */
-  /*  Submenu Card & Setting Row Renderers                                      */
+  /*  Submenu Entry & Setting Row Renderers                                     */
   /* -------------------------------------------------------------------------- */
 
   /**
-   * @param {MenuRecord} menu
-   * @param {{ searchItem?: SearchResultItem, showSource?: boolean, showLocate?: boolean }} [opts]
+   * Build the hover/focus-revealed secondary actions shared by entry rows.
+   * @param {"setting" | "menu" | "keybinding"} kind
+   * @param {string} id
+   * @param {boolean} starred
    */
-  #buildMenuCard(menu, opts = {}) {
+  #buildQuietActions(kind, id, starred) {
+    const quiet = el("div", "cl-row__quiet");
+    quiet.append(this.#buildStarButton(kind, id, starred));
+    const copyBtn = btn({
+      action: "copy-key",
+      iconClass: "fa-regular fa-copy",
+      tooltip: t("Setting.CopyKey", {key: id}),
+      className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
+    });
+    copyBtn.addEventListener("click", () => this.#copyKey(id));
+    quiet.append(copyBtn);
+    return quiet;
+  }
+
+  /**
+   * @param {MenuRecord} menu
+   * @param {{ searchItem?: SearchResultItem }} [opts]
+   */
+  #buildMenuRow(menu, opts = {}) {
     const view = this.#requireView();
     const isAnchor = view.anchor?.kind === "menu" && view.anchor.id === menu.id;
-    const card = el("article", `cl-menu-card${isAnchor ? " is-anchor" : ""}`);
-    card.dataset.itemKind = "menu";
-    card.dataset.itemId = menu.id;
+    const row = el("div", `cl-menu-row${isAnchor ? " is-anchor" : ""}`);
+    row.dataset.itemKind = "menu";
+    row.dataset.itemId = menu.id;
 
-    const head = el("div", "cl-menu-card__head");
-    const nameEl = el("div", "cl-menu-card__name");
-    nameEl.append(ic(menu.icon || "fa-solid fa-sliders"));
-    const titleSpan = el("span");
+    row.append(ic(`cl-menu-row__icon ${menu.icon || "fa-solid fa-sliders"}`));
+
+    const info = el("div", "cl-row__info");
+    const titleLine = el("div", "cl-row__titleline");
+    const nameEl = el("span", "cl-row__name");
     const titleHit = opts.searchItem?.hits.find(h => h.source === "menu" || h.source === "title");
-    renderHighlightedText(titleSpan, menu.name, titleHit?.ranges);
-    nameEl.append(titleSpan);
-
-    const headBadges = el("div", "cl-control-actions");
-    if (menu.restricted) {
-      headBadges.append(el("span", "cl-badge cl-badge--world", l("Menu.Restricted")));
-    }
+    renderHighlightedText(nameEl, menu.name, titleHit?.ranges);
+    titleLine.append(nameEl);
+    if (menu.restricted) titleLine.append(el("span", "cl-badge cl-badge--world", l("Menu.Restricted")));
     if (opts.searchItem) {
-      headBadges.append(el("span", "cl-badge cl-badge--hit", l(`CONFIGLENS.HitSource.${opts.searchItem.primarySource}`)));
+      titleLine.append(el("span", "cl-badge cl-badge--hit", l(`CONFIGLENS.HitSource.${opts.searchItem.primarySource}`)));
     }
-    const starBtn = this.#buildStarButton("menu", menu.id, menu.starred);
-    headBadges.append(starBtn);
-    head.append(nameEl, headBadges);
-    card.append(head);
-
+    info.append(titleLine);
     if (menu.hint) {
-      const hintP = el("p", "cl-menu-card__hint");
+      const hintEl = el("p", "cl-row__hint is-clamped");
       const hintHit = opts.searchItem?.hits.find(h => h.source === "hint");
-      renderHighlightedText(hintP, menu.hint, hintHit?.ranges);
-      card.append(hintP);
+      renderHighlightedText(hintEl, menu.hint, hintHit?.ranges);
+      info.append(hintEl);
     }
-
     if (view.troubleshootMode) {
       const ts = el("div", "cl-troubleshoot-strip");
       ts.append(el("code", "", menu.id));
       if (menu.englishName && menu.englishName !== menu.name) {
         ts.append(el("span", "", t("Setting.OriginalEnglish", {text: menu.englishName})));
       }
-      card.append(ts);
+      info.append(ts);
     }
+    const snippet = buildSearchSnippetStrip(opts.searchItem, view.troubleshootMode);
+    if (snippet) info.append(snippet);
 
-    const menuSnippet = buildSearchSnippetStrip(opts.searchItem, view.troubleshootMode);
-    if (menuSnippet) card.append(menuSnippet);
-
-    const foot = el("div", "cl-menu-card__foot");
-    const meta = el("div", "cl-row__meta");
-    if (opts.showSource) {
-      meta.append(el("span", "cl-badge", menu.sourceTitle));
-    }
-    const footActions = el("div", "cl-control-actions");
-    if (opts.showLocate) {
-      const locateBtn = btn({
-        action: "locate-in-module",
-        iconClass: "fa-solid fa-location-crosshairs",
-        tooltip: l("Search.LocateInModule"),
-        className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
-      });
-      locateBtn.addEventListener("click", () => this.#locateInModule("menu", menu.id, menu.namespace));
-      footActions.append(locateBtn);
-    }
-    footActions.append(this.#buildCustomGroupButton(menu.id));
-
+    const controls = el("div", "cl-row__controls");
+    const actions = el("div", "cl-control-actions");
+    actions.append(this.#buildQuietActions("menu", menu.id, menu.starred));
     const openBtn = btn({
       action: "open-submenu",
-      iconClass: menu.icon || "fa-solid fa-arrow-up-right-from-square",
-      label: menu.label || l("Menu.Open"),
-      className: "cl-btn cl-btn--primary cl-btn--xs",
+      iconClass: "fa-solid fa-arrow-up-right-from-square",
+      label: l("Menu.Open"),
+      className: "cl-btn cl-btn--xs",
       tooltip: l("Menu.DraftPreserved")
     });
     openBtn.addEventListener("click", () => {
       view.anchor = {kind: "menu", id: menu.id, namespace: menu.namespace};
       openSettingSubmenu(menu.id);
     });
-    footActions.append(openBtn);
-    foot.append(meta, footActions);
-    card.append(foot);
+    actions.append(openBtn);
+    controls.append(actions);
 
-    return card;
+    row.append(info, controls);
+    return row;
   }
 
   /**
    * @param {SettingRecord} setting
-   * @param {{ searchItem?: SearchResultItem, showSource?: boolean, showLocate?: boolean }} [opts]
+   * @param {{ searchItem?: SearchResultItem, showSource?: boolean }} [opts]
    */
   #buildSettingRow(setting, opts = {}) {
     const view = this.#requireView();
     const draft = this.#plan.settings.get(setting.id);
     const isDirty = Boolean(draft);
     const effectiveValue = getEffectiveSettingValue(this.#plan, setting);
-    const effectiveModified = !deepEqual(effectiveValue, setting.defaultValue);
+    const effectiveModified = !areSettingValuesEquivalent(effectiveValue, setting.defaultValue, setting);
     const isAnchor = view.anchor?.kind === "setting" && view.anchor.id === setting.id;
 
     const row = el("div", `cl-row${isDirty ? " is-dirty" : ""}${effectiveModified ? " is-modified" : ""}${isAnchor ? " is-anchor" : ""}`);
@@ -2273,7 +2032,6 @@ export class ConfigLensApp extends BaseApplicationV2 {
     row.dataset.itemId = setting.id;
     row.dataset.scope = setting.scope;
 
-    // Left column: title, badges, collapsible hint, troubleshoot strip
     const info = el("div", "cl-row__info");
     const titleLine = el("div", "cl-row__titleline");
 
@@ -2282,24 +2040,29 @@ export class ConfigLensApp extends BaseApplicationV2 {
     renderHighlightedText(nameEl, setting.name, titleHit?.ranges);
     titleLine.append(nameEl);
 
-    // Scope badge
     const scopeBadge = el("span", `cl-badge cl-badge--${setting.scope}`, l(`CONFIGLENS.Scope.${setting.scope}`));
     setTooltip(scopeBadge, l(`CONFIGLENS.ScopeHint.${setting.scope}`));
     titleLine.append(scopeBadge);
 
-    // Modified badge with hover default value preview
-    if (effectiveModified) {
+    if (isDirty) {
+      const dirtyBtn = el("button", "cl-badge cl-badge--dirty cl-badge--action");
+      dirtyBtn.type = "button";
+      dirtyBtn.dataset.action = "revert-setting-draft";
+      dirtyBtn.append(el("span", "", l("Setting.Unsaved")), ic("fa-solid fa-xmark"));
+      setTooltip(dirtyBtn, t("Setting.RevertDraftTo", {value: formatSettingValue(setting.currentValue, setting)}));
+      dirtyBtn.addEventListener("click", () => {
+        this.#plan = revertDraftToCurrent(this.#plan, "setting", setting.id);
+        this.#validationErrors.delete(setting.id);
+        this.#rawJsonDrafts.delete(setting.id);
+        this.#afterPlanChange([setting.id]);
+      });
+      titleLine.append(dirtyBtn);
+    } else if (effectiveModified) {
       const modBadge = el("span", "cl-badge cl-badge--modified", l("Setting.Modified"));
       setTooltip(modBadge, t("Setting.DefaultValue", {value: formatSettingValue(setting.defaultValue, setting)}));
       titleLine.append(modBadge);
     }
 
-    // Unsaved draft badge
-    if (isDirty) {
-      titleLine.append(el("span", "cl-badge cl-badge--dirty", l("Setting.Unsaved")));
-    }
-
-    // Requires reload badge
     if (setting.requiresReload) {
       const reloadBadge = el("span", "cl-badge cl-badge--reload");
       reloadBadge.append(ic("fa-solid fa-rotate"), el("span", "", l("Setting.RequiresReload")));
@@ -2310,19 +2073,15 @@ export class ConfigLensApp extends BaseApplicationV2 {
       titleLine.append(reloadBadge);
     }
 
-    // Source badge in cross-module/search views
     if (opts.showSource) {
       titleLine.append(el("span", "cl-badge", setting.sourceTitle));
     }
-
-    // Search hit attribution badge
     if (opts.searchItem) {
       titleLine.append(el("span", "cl-badge cl-badge--hit", l(`CONFIGLENS.HitSource.${opts.searchItem.primarySource}`)));
     }
 
     info.append(titleLine);
 
-    // Collapsible long hint
     if (setting.hint) {
       const isLong = setting.hint.length > LONG_HINT_THRESHOLD;
       const expanded = view.expandedHintIds.has(setting.id);
@@ -2337,13 +2096,12 @@ export class ConfigLensApp extends BaseApplicationV2 {
         toggleHint.addEventListener("click", () => {
           if (view.expandedHintIds.has(setting.id)) view.expandedHintIds.delete(setting.id);
           else view.expandedHintIds.add(setting.id);
-          this.#renderMain();
+          this.#refreshItems([setting.id]);
         });
         info.append(toggleHint);
       }
     }
 
-    // Troubleshoot strip (namespace.key + English + optional Event Trace link)
     if (view.troubleshootMode) {
       const ts = el("div", "cl-troubleshoot-strip");
       const keyCode = el("code");
@@ -2377,7 +2135,6 @@ export class ConfigLensApp extends BaseApplicationV2 {
     const settingSnippet = buildSearchSnippetStrip(opts.searchItem, view.troubleshootMode);
     if (settingSnippet) info.append(settingSnippet);
 
-    // Right column: native control + validation error + quick actions
     const controls = el("div", "cl-row__controls");
     const controlLine = el("div", "cl-control-line");
     controlLine.append(this.#buildSettingControl(setting, effectiveValue));
@@ -2391,53 +2148,25 @@ export class ConfigLensApp extends BaseApplicationV2 {
     }
 
     const actions = el("div", "cl-control-actions");
-
-    if (opts.showLocate) {
-      const locateBtn = btn({
-        action: "locate-in-module",
-        iconClass: "fa-solid fa-location-crosshairs",
-        tooltip: l("Search.LocateInModule"),
-        className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
+    actions.append(this.#buildQuietActions("setting", setting.id, setting.starred));
+    if (setting.editable && effectiveModified) {
+      const resetBtn = btn({
+        action: "reset-setting-default",
+        iconClass: "fa-solid fa-eraser",
+        label: l("Setting.ResetDefaultShort"),
+        tooltip: t("Setting.DefaultValue", {value: formatSettingValue(setting.defaultValue, setting)}),
+        className: "cl-btn cl-btn--quiet cl-btn--xs"
       });
-      locateBtn.addEventListener("click", () => this.#locateInModule("setting", setting.id, setting.namespace));
-      actions.append(locateBtn);
-    }
-
-    actions.append(this.#buildStarButton("setting", setting.id, setting.starred));
-    actions.append(this.#buildCustomGroupButton(setting.id));
-
-    if (isDirty) {
-      const revertBtn = btn({
-        action: "revert-setting-draft",
-        iconClass: "fa-solid fa-rotate-left",
-        tooltip: l("Setting.RevertDraft"),
-        className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
-      });
-      revertBtn.addEventListener("click", () => {
-        this.#plan = revertDraftToCurrent(this.#plan, "setting", setting.id);
+      resetBtn.addEventListener("click", () => {
+        const res = stageResetSettingToDefault(this.#plan, setting);
+        this.#plan = res.plan;
         this.#validationErrors.delete(setting.id);
         this.#rawJsonDrafts.delete(setting.id);
-        this.#afterPlanChange();
+        view.anchor = {kind: "setting", id: setting.id, namespace: setting.namespace};
+        this.#afterPlanChange([setting.id]);
       });
-      actions.append(revertBtn);
+      actions.append(resetBtn);
     }
-
-    const resetBtn = btn({
-      action: "reset-setting-default",
-      iconClass: "fa-solid fa-arrow-rotate-left",
-      tooltip: `${l("Setting.ResetDefault")} (${t("Setting.DefaultValue", {value: formatSettingValue(setting.defaultValue, setting)})})`,
-      className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs",
-      disabled: !setting.editable || !effectiveModified
-    });
-    resetBtn.addEventListener("click", () => {
-      const res = stageResetSettingToDefault(this.#plan, setting);
-      this.#plan = res.plan;
-      this.#validationErrors.delete(setting.id);
-      this.#rawJsonDrafts.delete(setting.id);
-      view.anchor = {kind: "setting", id: setting.id, namespace: setting.namespace};
-      this.#afterPlanChange();
-    });
-    actions.append(resetBtn);
 
     controls.append(actions);
     row.append(info, controls);
@@ -2462,13 +2191,13 @@ export class ConfigLensApp extends BaseApplicationV2 {
       if (!res.validation.ok) {
         const first = res.validation.issues[0];
         this.#validationErrors.set(setting.id, first ? formatIssue(first) : l("Validation.Required"));
-        this.#renderMain();
+        this.#refreshItems([setting.id]);
         return;
       }
       this.#validationErrors.delete(setting.id);
       this.#rawJsonDrafts.delete(setting.id);
       this.#plan = res.plan;
-      this.#afterPlanChange();
+      this.#afterPlanChange([setting.id]);
     };
 
     if (setting.controlKind === "boolean") {
@@ -2590,7 +2319,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
 
     if (setting.controlKind === "color") {
       const wrap = el("div", "cl-color-wrap");
-      const strVal = typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value) ? value : "#000000";
+      const normalizedColor = normalizeColorValue(value);
+      const strVal = typeof normalizedColor === "string" && /^#[0-9a-f]{6}$/.test(normalizedColor) ? normalizedColor : "#000000";
       const picker = el("input");
       picker.type = "color";
       picker.value = strVal;
@@ -2599,7 +2329,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
 
       const textInput = el("input", `cl-input${isInvalid ? " cl-input--invalid" : ""}`);
       textInput.type = "text";
-      textInput.value = String(value ?? "");
+      textInput.value = value instanceof Number ? strVal : String(value ?? "");
       textInput.disabled = disabled;
       textInput.dataset.settingInput = setting.id;
       textInput.setAttribute("aria-label", setting.name);
@@ -2702,47 +2432,53 @@ export class ConfigLensApp extends BaseApplicationV2 {
   /* -------------------------------------------------------------------------- */
 
   /**
-   * @param {string} moduleId
-   * @param {KeybindingRecord[]} keybindings
+   * Collapsible keybinding block at the end of a settings-mode section.
+   * @param {PageSection} section
    * @param {ReturnType<typeof detectKeybindingConflicts>} liveConflicts
    */
-  #buildEmbeddedModuleKeybindings(moduleId, keybindings, liveConflicts) {
+  #buildEmbeddedKeybindings(section, liveConflicts) {
+    const catalog = this.#requireCatalog();
     const view = this.#requireView();
-    const wrap = el("section", "cl-embedded-kb");
+    const expanded = view.expandedKeybindingSections.has(section.id);
+    const keybindings = section.keybindingIds
+      .map(id => catalog.keybindings.get(id))
+      .filter(/** @returns {kb is KeybindingRecord} */ kb => Boolean(kb));
+    const wrap = el("div", "cl-embedded-kb");
     const head = el("div", "cl-embedded-kb__head");
 
     const toggleBtn = btn({
       action: "toggle-module-keybindings",
-      iconClass: view.moduleKeybindingsExpanded ? "fa-solid fa-chevron-down" : "fa-solid fa-chevron-right",
+      iconClass: expanded ? "fa-solid fa-chevron-down" : "fa-solid fa-chevron-right",
       label: t("ModuleKeybindings.SectionTitle", {count: keybindings.length}),
-      className: "cl-btn cl-btn--quiet cl-btn--xs"
+      className: "cl-btn cl-btn--quiet cl-btn--xs",
+      pressed: expanded
     });
     toggleBtn.addEventListener("click", () => {
-      view.moduleKeybindingsExpanded = !view.moduleKeybindingsExpanded;
-      this.#renderMain();
+      if (view.expandedKeybindingSections.has(section.id)) view.expandedKeybindingSections.delete(section.id);
+      else view.expandedKeybindingSections.add(section.id);
+      this.#refreshSection(section.id);
     });
 
     const openModeBtn = btn({
       action: "jump-module-keybindings",
       iconClass: "fa-solid fa-keyboard",
       label: l("ModuleKeybindings.OpenInKeybindings"),
-      className: "cl-btn cl-btn--xs"
+      className: "cl-btn cl-btn--quiet cl-btn--xs"
     });
     openModeBtn.addEventListener("click", () => {
-      this.applyOpenOptions({mode: "keybindings", navView: "sources", moduleId});
+      this.applyOpenOptions({mode: "keybindings", moduleId: section.namespace});
     });
 
     head.append(toggleBtn, openModeBtn);
     wrap.append(head);
 
-    const body = el("div", "cl-embedded-kb__body");
-    body.hidden = !view.moduleKeybindingsExpanded;
-    if (view.moduleKeybindingsExpanded) {
+    if (expanded) {
+      const body = el("div", "cl-embedded-kb__body");
       for (const kb of keybindings) {
-        body.append(this.#buildKeybindingRow(kb, liveConflicts, {showSource: false, showLocate: false}));
+        body.append(this.#buildKeybindingRow(kb, liveConflicts));
       }
+      wrap.append(body);
     }
-    wrap.append(body);
     return wrap;
   }
 
@@ -2784,7 +2520,9 @@ export class ConfigLensApp extends BaseApplicationV2 {
       titleLine.append(el("span", "cl-badge", kb.sourceTitle));
     }
 
-    titleLine.append(el("span", "cl-badge", l(`CONFIGLENS.Keybinding.Precedence.${kb.precedenceLabel}`)));
+    if (kb.precedenceLabel !== "normal") {
+      titleLine.append(el("span", "cl-badge cl-badge--precedence", l(`CONFIGLENS.Keybinding.Precedence.${kb.precedenceLabel}`)));
+    }
 
     if (kb.restricted) {
       titleLine.append(el("span", "cl-badge cl-badge--world", l("Keybinding.Restricted")));
@@ -2796,7 +2534,16 @@ export class ConfigLensApp extends BaseApplicationV2 {
       titleLine.append(el("span", "cl-badge cl-badge--conflict", t("Keybinding.ConflictBadge", {count: conflictKeys.length})));
     }
     if (isDirty) {
-      titleLine.append(el("span", "cl-badge cl-badge--dirty", l("Setting.Unsaved")));
+      const dirtyBtn = el("button", "cl-badge cl-badge--dirty cl-badge--action");
+      dirtyBtn.type = "button";
+      dirtyBtn.dataset.action = "revert-keybinding-draft";
+      dirtyBtn.append(el("span", "", l("Setting.Unsaved")), ic("fa-solid fa-xmark"));
+      setTooltip(dirtyBtn, t("Setting.RevertDraftTo", {value: formatKeybindingList(kb.currentEditable, l("Keybinding.Unbound"))}));
+      dirtyBtn.addEventListener("click", () => {
+        this.#plan = revertDraftToCurrent(this.#plan, "keybinding", kb.id);
+        this.#afterPlanChange();
+      });
+      titleLine.append(dirtyBtn);
     } else if (isModified) {
       const modBadge = el("span", "cl-badge cl-badge--modified", l("Setting.Modified"));
       setTooltip(modBadge, t("Setting.DefaultValue", {value: formatKeybindingList(kb.defaultEditable, l("Keybinding.Unbound"))}));
@@ -2831,50 +2578,35 @@ export class ConfigLensApp extends BaseApplicationV2 {
     const kbSnippet = buildSearchSnippetStrip(opts.searchItem, view.troubleshootMode);
     if (kbSnippet) info.append(kbSnippet);
 
-    // Action icons (locate, star, custom group, revert draft, reset default)
     const actions = el("div", "cl-control-actions");
     if (opts.showLocate) {
       const locateBtn = btn({
-        action: "locate-in-module",
+        action: "locate-in-page",
         iconClass: "fa-solid fa-location-crosshairs",
-        tooltip: l("Search.LocateInModule"),
-        className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
+        label: l("Search.LocateInPage"),
+        className: "cl-btn cl-btn--quiet cl-btn--xs"
       });
-      locateBtn.addEventListener("click", () => this.#locateInModule("keybinding", kb.id, kb.namespace));
+      locateBtn.addEventListener("click", () => this.#locateItem("keybinding", kb.id));
       actions.append(locateBtn);
     }
-    actions.append(this.#buildStarButton("keybinding", kb.id, kb.starred));
-    actions.append(this.#buildCustomGroupButton(kb.id));
+    actions.append(this.#buildQuietActions("keybinding", kb.id, kb.starred));
 
-    if (isDirty) {
-      const revertBtn = btn({
-        action: "revert-keybinding-draft",
-        iconClass: "fa-solid fa-rotate-left",
-        tooltip: l("Keybinding.RevertDraft"),
-        className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
+    if (!areKeybindingListsEqual(editableBindings, kb.defaultEditable)) {
+      const resetBtn = btn({
+        action: "reset-keybinding-default",
+        iconClass: "fa-solid fa-eraser",
+        label: l("Setting.ResetDefaultShort"),
+        tooltip: t("Setting.DefaultValue", {value: formatKeybindingList(kb.defaultEditable, l("Keybinding.Unbound"))}),
+        className: "cl-btn cl-btn--quiet cl-btn--xs"
       });
-      revertBtn.addEventListener("click", () => {
-        this.#plan = revertDraftToCurrent(this.#plan, "keybinding", kb.id);
+      resetBtn.addEventListener("click", () => {
+        const res = stageResetKeybindingToDefault(this.#plan, kb, {isGM: this.#requireCatalog().isGM});
+        this.#plan = res.plan;
+        view.anchor = {kind: "keybinding", id: kb.id, namespace: kb.namespace};
         this.#afterPlanChange();
       });
-      actions.append(revertBtn);
+      actions.append(resetBtn);
     }
-
-    const canReset = !deepEqual(editableBindings, kb.defaultEditable);
-    const resetBtn = btn({
-      action: "reset-keybinding-default",
-      iconClass: "fa-solid fa-arrow-rotate-left",
-      tooltip: l("Keybinding.ResetDefault"),
-      className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs",
-      disabled: !canReset
-    });
-    resetBtn.addEventListener("click", () => {
-      const res = stageResetKeybindingToDefault(this.#plan, kb, {isGM: this.#requireCatalog().isGM});
-      this.#plan = res.plan;
-      view.anchor = {kind: "keybinding", id: kb.id, namespace: kb.namespace};
-      this.#afterPlanChange();
-    });
-    actions.append(resetBtn);
 
     top.append(info, actions);
     row.append(top);
@@ -2952,16 +2684,80 @@ export class ConfigLensApp extends BaseApplicationV2 {
       }
     }
 
-    // Conflict execution order card
-    if (hasConflict) {
-      for (const comboKey of conflictKeys) {
-        const group = liveConflicts.conflicts.get(comboKey);
-        if (!group) continue;
-        row.append(this.#buildConflictBox(group, kb.id));
-      }
+    // One line per conflicting combination: who fires first and who is pre-empted.
+    for (const comboKey of conflictKeys) {
+      const group = liveConflicts.conflicts.get(comboKey);
+      if (group) row.append(this.#buildConflictNote(group, kb.id));
     }
 
     return row;
+  }
+
+  /**
+   * @param {KeybindingConflictGroup} group
+   * @param {string} actionId
+   */
+  #buildConflictNote(group, actionId) {
+    const note = el("div", "cl-conflict-note");
+    note.append(ic("fa-solid fa-triangle-exclamation"));
+    const self = group.participants.find(p => p.actionId === actionId);
+    const others = group.participants.filter(p => p.actionId !== actionId);
+    const first = group.participants[0];
+    const names = others.map(p => `${p.name} (${p.sourceTitle})`).join(", ");
+    const text = self && self.rank === 1
+      ? t("Keybinding.ConflictFiresFirst", {combo: group.displayCombo, names})
+      : t("Keybinding.ConflictPreempted", {combo: group.displayCombo, name: `${first?.name ?? ""} (${first?.sourceTitle ?? ""})`});
+    note.append(el("span", "cl-conflict-note__text", text));
+    for (const other of others) {
+      const jumpBtn = btn({
+        action: "jump-conflict-action",
+        iconClass: "fa-solid fa-arrow-right",
+        tooltip: t("Keybinding.JumpTo", {name: other.name}),
+        className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
+      });
+      jumpBtn.addEventListener("click", () => this.#locateItem("keybinding", other.actionId));
+      note.append(jumpBtn);
+    }
+    return note;
+  }
+
+  /**
+   * Firing order of every live conflict shown once at the top of the page while the
+   * conflicts-only chip is active.
+   * @param {ReturnType<typeof detectKeybindingConflicts>} liveConflicts
+   * @param {PageVisibility} vis
+   * @returns {HTMLElement | null}
+   */
+  #buildConflictOverview(liveConflicts, vis) {
+    const groups = [...liveConflicts.conflicts.values()]
+      .filter(group => group.participants.some(p => vis.items.has(p.actionId)));
+    if (!groups.length) return null;
+    const wrap = el("div", "cl-conflict-overview");
+    wrap.append(el("h4", "cl-conflict-overview__title", t("Keybinding.ConflictOverview", {count: groups.length})));
+    const list = el("div", "cl-conflict-overview__list");
+    for (const group of groups) list.append(this.#buildConflictOrderLine(group));
+    wrap.append(list);
+    return wrap;
+  }
+
+  /**
+   * One line per conflicting combination: the combo, then its actions in firing order.
+   * @param {KeybindingConflictGroup} group
+   */
+  #buildConflictOrderLine(group) {
+    const line = el("div", "cl-conflict-line");
+    line.append(el("span", "cl-binding-pill cl-binding-pill--locked", group.displayCombo));
+    group.participants.forEach((p, index) => {
+      if (index > 0) line.append(ic("cl-conflict-line__sep fa-solid fa-angle-right"));
+      const chip = el("button", `cl-conflict-line__action${p.rank === 1 ? " is-first" : ""}`);
+      chip.type = "button";
+      chip.dataset.action = "jump-conflict-action";
+      setTooltip(chip, `${t("Keybinding.JumpTo", {name: p.name})} · ${p.sourceTitle}`);
+      chip.append(el("span", "cl-conflict-rank" + (p.rank === 1 ? " is-first" : ""), `#${p.rank}`), el("span", "", p.name));
+      chip.addEventListener("click", () => this.#locateItem("keybinding", p.actionId));
+      line.append(chip);
+    });
+    return line;
   }
 
   #buildRecordingPill() {
@@ -2980,50 +2776,6 @@ export class ConfigLensApp extends BaseApplicationV2 {
     });
     pill.append(cancel);
     return pill;
-  }
-
-  /**
-   * @param {KeybindingConflictGroup} group
-   * @param {string} currentActionId
-   */
-  #buildConflictBox(group, currentActionId) {
-    const box = el("div", "cl-conflict-box");
-    const head = el("div", "cl-conflict-box__head");
-    head.append(
-      ic("fa-solid fa-triangle-exclamation"),
-      el("span", "", t("Keybinding.ConflictOrder", {combo: group.displayCombo}))
-    );
-    const list = el("div", "cl-conflict-list");
-    for (const p of group.participants) {
-      const item = el("div", "cl-conflict-item");
-      const left = el("div", "cl-row__titleline");
-      left.append(
-        el("span", `cl-conflict-rank${p.rank === 1 ? " is-first" : ""}`, t("Keybinding.ConflictFiringRank", {
-          rank: p.rank,
-          precedence: l(`CONFIGLENS.Keybinding.Precedence.${p.precedenceLabel}`)
-        })),
-        el("strong", "", p.name),
-        el("span", "cl-badge", p.sourceTitle)
-      );
-      if (p.uneditable) {
-        left.append(el("span", "cl-badge", l("Keybinding.Uneditable")));
-      }
-      item.append(left);
-
-      if (p.actionId !== currentActionId) {
-        const jumpBtn = btn({
-          action: "jump-conflict-action",
-          iconClass: "fa-solid fa-arrow-right",
-          tooltip: l("Search.LocateInModule"),
-          className: "cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs"
-        });
-        jumpBtn.addEventListener("click", () => this.#locateInModule("keybinding", p.actionId, p.namespace));
-        item.append(jumpBtn);
-      }
-      list.append(item);
-    }
-    box.append(head, list);
-    return box;
   }
 
   /**
@@ -3089,11 +2841,11 @@ export class ConfigLensApp extends BaseApplicationV2 {
 
   #buildRecentChangesView() {
     const catalog = this.#requireCatalog();
-    const wrap = el("div", "cl-section-block");
-    const header = el("div", "cl-view-header");
-    const titles = el("div", "cl-view-header__titles");
-    titles.append(el("h3", "cl-view-header__title", l("Recent.Title")));
-    const actions = el("div", "cl-view-header__actions");
+    const wrap = el("div", "cl-recent");
+    const header = el("div", "cl-recent__head");
+    const titles = el("div", "cl-recent__titles");
+    titles.append(el("h4", "cl-recent__title", l("Recent.Title")));
+    const actions = el("div", "cl-recent__actions");
     if (this.#recentChanges.length > 0) {
       const clearBtn = btn({
         action: "clear-recent",
@@ -3105,8 +2857,9 @@ export class ConfigLensApp extends BaseApplicationV2 {
         this.#recentChanges = [];
         void saveRecentChanges([]);
         this.#reloadCatalog();
-        this.#renderRail();
-        this.#renderMain();
+        this.#renderPage();
+        this.#renderFooter();
+        this.#renderDrawer();
       });
       actions.append(clearBtn);
     }
@@ -3259,7 +3012,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       iconClass: "fa-solid fa-list-check",
       label: l("Plan.ToggleDrawer"),
       className: `cl-btn cl-btn--xs${view.drawerOpen === "plan" ? " cl-btn--active" : ""}`,
-      disabled: summary.totalCount === 0 && view.drawerOpen !== "plan"
+      disabled: summary.totalCount === 0 && this.#recentChanges.length === 0 && view.drawerOpen !== "plan"
     });
     reviewBtn.addEventListener("click", () => this.#toggleDrawer("plan"));
     center.append(reviewBtn);
@@ -3502,6 +3255,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
       body.append(list);
     }
 
+    body.append(this.#buildRecentChangesView());
+
     const foot = el("div", "cl-drawer__foot");
     const discardBtn = btn({
       action: "drawer-discard-all",
@@ -3666,16 +3421,17 @@ export class ConfigLensApp extends BaseApplicationV2 {
     });
     metaCard.append(labelInput);
 
-    const modOnlyLabel = el("label", "cl-check-row");
-    const modOnlyCb = el("input");
-    modOnlyCb.type = "checkbox";
-    modOnlyCb.checked = this.#exportPreset === "modified" || this.#exportModifiedOnly;
-    modOnlyCb.disabled = this.#exportPreset === "modified";
-    modOnlyCb.addEventListener("change", () => {
-      this.#exportModifiedOnly = modOnlyCb.checked;
-    });
-    modOnlyLabel.append(modOnlyCb, el("span", "", l("Snapshot.ModifiedOnly")));
-    metaCard.append(modOnlyLabel);
+    if (this.#exportPreset !== "modified") {
+      const modOnlyLabel = el("label", "cl-check-row");
+      const modOnlyCb = el("input");
+      modOnlyCb.type = "checkbox";
+      modOnlyCb.checked = this.#exportModifiedOnly;
+      modOnlyCb.addEventListener("change", () => {
+        this.#exportModifiedOnly = modOnlyCb.checked;
+      });
+      modOnlyLabel.append(modOnlyCb, el("span", "", l("Snapshot.ModifiedOnly")));
+      metaCard.append(modOnlyLabel);
+    }
 
     const kbLabel = el("label", "cl-check-row");
     const kbCb = el("input");
@@ -4074,16 +3830,19 @@ export class ConfigLensApp extends BaseApplicationV2 {
     if (report.totalCount === 0) {
       body.append(this.#buildEmptyState("fa-solid fa-sparkles", l("Orphan.Empty")));
     } else {
+      const removable = report.groups.filter(g => g.status !== "disabled");
+      const dormant = report.groups.filter(g => g.status === "disabled");
+      const uninstalledEntries = report.entries.filter(e => e.status === "uninstalled" && e.canDelete);
+
       const bar = el("div", "cl-footer__left");
       const selAllBtn = btn({
         action: "orphan-select-all",
-        label: l("Orphan.SelectAll"),
-        className: "cl-btn cl-btn--xs"
+        label: t("Orphan.SelectUninstalled", {count: uninstalledEntries.length}),
+        className: "cl-btn cl-btn--xs",
+        disabled: uninstalledEntries.length === 0
       });
       selAllBtn.addEventListener("click", () => {
-        for (const entry of report.entries) {
-          if (entry.canDelete) this.#orphanSelected.add(`${entry.storageScope}:${entry.fullKey}`);
-        }
+        for (const entry of uninstalledEntries) this.#orphanSelected.add(`${entry.storageScope}:${entry.fullKey}`);
         this.#renderDrawer();
       });
       const selNoneBtn = btn({
@@ -4098,37 +3857,21 @@ export class ConfigLensApp extends BaseApplicationV2 {
       bar.append(selAllBtn, selNoneBtn);
       body.append(bar);
 
-      for (const group of report.groups) {
-        const sec = el("div", "cl-field-card");
-        const gHead = el("div", "cl-row__titleline");
-        gHead.append(
-          el("strong", "", group.moduleTitle ? `${group.moduleTitle} (${group.namespace})` : group.namespace),
-          el("span", "cl-badge", l(`CONFIGLENS.Orphan.Status.${group.status}`))
-        );
-        sec.append(gHead);
+      for (const group of removable) body.append(this.#buildOrphanGroup(group));
 
-        for (const entry of group.entries) {
-          const scopedId = `${entry.storageScope}:${entry.fullKey}`;
-          const row = el("label", "cl-check-row");
-          const cb = el("input");
-          cb.type = "checkbox";
-          cb.checked = this.#orphanSelected.has(scopedId);
-          cb.disabled = !entry.canDelete;
-          cb.addEventListener("change", () => {
-            if (cb.checked) this.#orphanSelected.add(scopedId);
-            else this.#orphanSelected.delete(scopedId);
-            this.#renderDrawer();
-          });
-          row.append(
-            cb,
-            el("span", `cl-badge cl-badge--${entry.storageScope === "world" ? "world" : "client"}`,
-              entry.storageScope === "world" ? l("Orphan.ScopeWorld") : l("Orphan.ScopeClient")),
-            el("code", "", entry.fullKey),
-            el("span", "cl-row__meta", entry.valuePreview)
-          );
-          sec.append(row);
-        }
-        body.append(sec);
+      if (dormant.length) {
+        const details = el("details", "cl-orphan-dormant");
+        details.dataset.role = "orphan-dormant";
+        details.open = this.#orphanDormantOpen;
+        details.addEventListener("toggle", () => {
+          this.#orphanDormantOpen = details.open;
+        });
+        const dormantCount = dormant.reduce((sum, g) => sum + g.entries.length, 0);
+        const summary = el("summary", "cl-orphan-dormant__summary");
+        summary.append(ic("fa-solid fa-box-archive"), el("span", "", t("Orphan.DormantTitle", {count: dormantCount})));
+        details.append(summary, el("p", "cl-row__meta", l("Orphan.DormantHint")));
+        for (const group of dormant) details.append(this.#buildOrphanGroup(group));
+        body.append(details);
       }
     }
 
@@ -4148,6 +3891,43 @@ export class ConfigLensApp extends BaseApplicationV2 {
 
     drawer.append(head, body, foot);
     return drawer;
+  }
+
+  /**
+   * @param {OrphanReport["groups"][number]} group
+   */
+  #buildOrphanGroup(group) {
+    const sec = el("div", "cl-field-card");
+    sec.dataset.orphanStatus = group.status;
+    const gHead = el("div", "cl-row__titleline");
+    gHead.append(
+      el("strong", "", group.moduleTitle ? `${group.moduleTitle} (${group.namespace})` : group.namespace),
+      el("span", "cl-badge", l(`CONFIGLENS.Orphan.Status.${group.status}`))
+    );
+    sec.append(gHead);
+
+    for (const entry of group.entries) {
+      const scopedId = `${entry.storageScope}:${entry.fullKey}`;
+      const row = el("label", "cl-check-row");
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.checked = this.#orphanSelected.has(scopedId);
+      cb.disabled = !entry.canDelete;
+      cb.addEventListener("change", () => {
+        if (cb.checked) this.#orphanSelected.add(scopedId);
+        else this.#orphanSelected.delete(scopedId);
+        this.#renderDrawer();
+      });
+      row.append(
+        cb,
+        el("span", `cl-badge cl-badge--${entry.storageScope === "world" ? "world" : "client"}`,
+          entry.storageScope === "world" ? l("Orphan.ScopeWorld") : l("Orphan.ScopeClient")),
+        el("code", "", entry.fullKey),
+        el("span", "cl-row__meta", entry.valuePreview)
+      );
+      sec.append(row);
+    }
+    return sec;
   }
 
   /** @param {OrphanReport} report */
@@ -4263,49 +4043,89 @@ export class ConfigLensApp extends BaseApplicationV2 {
    * @param {string} id
    */
   #toggleStar(kind, id) {
+    const catalog = this.#requireCatalog();
     const field = kind === "setting"
       ? "starredSettings"
       : (kind === "menu" ? "starredMenus" : "starredKeybindings");
     const next = new Set(this.#prefs[field]);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
+    const starred = !next.has(id);
+    if (starred) next.add(id);
+    else next.delete(id);
     this.#prefs = {...this.#prefs, [field]: Array.from(next)};
     void saveUserPreferences(this.#prefs);
-    this.#reloadCatalog();
-    this.#renderRail();
-    this.#renderMain();
+    const record = kind === "setting" ? catalog.settings.get(id) : (kind === "menu" ? catalog.menus.get(id) : catalog.keybindings.get(id));
+    if (record) record.starred = starred;
+    const view = this.#requireView();
+    const filtering = view.mode === "keybindings" ? view.keybindingsFilter.starredOnly : view.settingsFilter.starredOnly;
+    if (filtering) this.#renderPage();
+    else this.#refreshItems([id]);
   }
 
-  /** @param {string} itemId */
-  #buildCustomGroupButton(itemId) {
-    const groups = this.#prefs.customGroups;
-    const assignedCount = groups.filter(g => g.itemIds.includes(itemId)).length;
-    const node = btn({
-      action: "manage-item-groups",
-      iconClass: assignedCount > 0 ? "fa-solid fa-folder-check" : "fa-solid fa-folder-plus",
-      tooltip: l("Setting.AddToGroup"),
-      className: `cl-btn cl-btn--quiet cl-btn--icon cl-btn--xs${assignedCount > 0 ? " cl-btn--active" : ""}`
-    });
-    node.addEventListener("click", () => {
-      void this.#promptAssignCustomGroups(itemId);
-    });
-    return node;
+  /** @param {string} id */
+  #copyKey(id) {
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (!clipboard?.writeText) {
+      notify(id, "info");
+      return;
+    }
+    clipboard.writeText(id).then(
+      () => notify(t("Setting.KeyCopied", {key: id}), "info"),
+      () => notify(id, "info")
+    );
   }
 
-  async #promptCreateCustomGroup() {
-    const name = await this.#promptTextDialog(l("CustomGroup.Create"), l("CustomGroup.NamePlaceholder"), "");
-    if (!name || !name.trim()) return;
-    const id = `custom:${Date.now().toString(36)}`;
-    this.#prefs = {
-      ...this.#prefs,
-      customGroups: [...this.#prefs.customGroups, {id, name: name.trim(), itemIds: []}]
-    };
-    await saveUserPreferences(this.#prefs);
-    this.#reloadCatalog();
-    this.#requireView().navView = "domains";
-    this.#requireView().selectedNavId = id;
-    this.#renderRail();
-    this.#renderMain();
+  /**
+   * Let the user choose the domain a module joins, or create a custom group for it.
+   * @param {PageSection} section
+   */
+  async #promptMoveModuleDomain(section) {
+    const current = this.#prefs.moduleDomains[section.namespace] ?? "";
+    const optionHtml = [
+      `<option value="" ${current ? "" : "selected"}>${escapeHtml(l("Section.DomainAuto"))}</option>`,
+      ...BUILTIN_DOMAINS.map(d => {
+        const label = l(d.labelKey);
+        return `<option value="${escapeHtml(d.id)}" ${current === d.id ? "selected" : ""}>${escapeHtml(label === d.labelKey ? d.fallbackLabel : label)}</option>`;
+      }),
+      ...this.#prefs.customGroups.map(g => `<option value="${escapeHtml(g.id)}" ${current === g.id ? "selected" : ""}>${escapeHtml(g.name)}</option>`)
+    ].join("");
+    const content = `<div class="cl-dialog-form">
+      <label>${escapeHtml(l("Section.DomainSelect"))}<select name="domain">${optionHtml}</select></label>
+      <label>${escapeHtml(l("Section.DomainNewGroup"))}<input type="text" name="newGroup" placeholder="${escapeHtml(l("CustomGroup.NamePlaceholder"))}"></label>
+    </div>`;
+
+    const DialogV2Class = typeof foundry !== "undefined" ? foundry?.applications?.api?.DialogV2 : undefined;
+    const promptFn = /** @type {((opts: Record<string, unknown>) => Promise<unknown>) | undefined} */ (
+      /** @type {unknown} */ (DialogV2Class?.prompt)
+    );
+    if (typeof promptFn !== "function") return;
+    const choice = await promptFn.call(DialogV2Class, {
+      modal: true,
+      window: {title: t("Section.MoveDomainTitle", {module: this.#sectionTitle(section)})},
+      content,
+      ok: {
+        label: l("Plan.Apply"),
+        callback: (/** @type {Event} */ _ev, /** @type {HTMLButtonElement} */ button) => {
+          const form = button.form;
+          const select = /** @type {HTMLSelectElement | null} */ (form?.querySelector('select[name="domain"]') ?? null);
+          const input = /** @type {HTMLInputElement | null} */ (form?.querySelector('input[name="newGroup"]') ?? null);
+          return {domain: select?.value ?? "", newGroup: input?.value ?? ""};
+        }
+      }
+    });
+    if (!choice || typeof choice !== "object") return;
+    const {domain, newGroup} = /** @type {{ domain: string, newGroup: string }} */ (choice);
+
+    let target = domain;
+    let customGroups = this.#prefs.customGroups;
+    if (newGroup.trim()) {
+      target = normalizeCustomGroupId(Date.now().toString(36));
+      customGroups = [...customGroups, {id: target, name: newGroup.trim()}];
+    }
+    const moduleDomains = {...this.#prefs.moduleDomains};
+    if (target) moduleDomains[section.namespace] = target;
+    else delete moduleDomains[section.namespace];
+    this.#updateOutlinePrefs({moduleDomains, customGroups});
+    this.#scrollToNamespace(section.namespace);
   }
 
   /** @param {string} groupId */
@@ -4315,108 +4135,37 @@ export class ConfigLensApp extends BaseApplicationV2 {
     if (!existing) return;
     const name = await this.#promptTextDialog(l("CustomGroup.Rename"), l("CustomGroup.NamePlaceholder"), existing.name);
     if (!name || !name.trim()) return;
-    this.#prefs = {
-      ...this.#prefs,
+    this.#updateOutlinePrefs({
       customGroups: this.#prefs.customGroups.map(g =>
-        normalizeCustomGroupId(g.id) === targetId ? {...g, id: targetId, name: name.trim()} : g
+        normalizeCustomGroupId(g.id) === targetId ? {id: targetId, name: name.trim()} : g
       )
-    };
-    await saveUserPreferences(this.#prefs);
-    this.#reloadCatalog();
-    this.#renderRail();
-    this.#renderMain();
+    });
   }
 
-  /** @param {string} groupId */
+  /**
+   * Delete a custom group; its modules return to their inferred domains.
+   * @param {string} groupId
+   */
   #deleteCustomGroup(groupId) {
     const targetId = normalizeCustomGroupId(groupId);
-    this.#prefs = {
-      ...this.#prefs,
+    const moduleDomains = Object.fromEntries(
+      Object.entries(this.#prefs.moduleDomains).filter(([, domain]) => normalizeCustomGroupId(domain) !== targetId)
+    );
+    this.#updateOutlinePrefs({
+      moduleDomains,
       customGroups: this.#prefs.customGroups.filter(g => normalizeCustomGroupId(g.id) !== targetId)
-    };
-    void saveUserPreferences(this.#prefs);
-    this.#reloadCatalog();
-    this.#ensureValidSelection();
-    this.#renderRail();
-    this.#renderMain();
+    });
   }
 
-  /** @param {string} itemId */
-  async #promptAssignCustomGroups(itemId) {
-    if (!this.#prefs.customGroups.length) {
-      const name = await this.#promptTextDialog(l("CustomGroup.Create"), l("CustomGroup.NamePlaceholder"), "");
-      if (!name || !name.trim()) return;
-      const id = `custom:${Date.now().toString(36)}`;
-      this.#prefs = {
-        ...this.#prefs,
-        customGroups: [{id, name: name.trim(), itemIds: [itemId]}]
-      };
-      await saveUserPreferences(this.#prefs);
-      this.#reloadCatalog();
-      this.#renderRail();
-      this.#renderMain();
-      return;
-    }
-
-    const DialogV2Class = typeof foundry !== "undefined" ? foundry?.applications?.api?.DialogV2 : undefined;
-    const promptFn = /** @type {((opts: Record<string, unknown>) => Promise<unknown>) | undefined} */ (
-      /** @type {unknown} */ (DialogV2Class?.prompt)
-    );
-    if (typeof promptFn !== "function") {
-      // Fallback for minimal test environments: toggle membership in first group.
-      const first = this.#prefs.customGroups[0];
-      const firstId = normalizeCustomGroupId(first.id);
-      const has = first.itemIds.includes(itemId);
-      const nextIds = has ? first.itemIds.filter(x => x !== itemId) : [...first.itemIds, itemId];
-      this.#prefs = {
-        ...this.#prefs,
-        customGroups: this.#prefs.customGroups.map(g =>
-          normalizeCustomGroupId(g.id) === firstId ? {...g, id: firstId, itemIds: nextIds} : g
-        )
-      };
-      await saveUserPreferences(this.#prefs);
-      this.#reloadCatalog();
-      this.#renderRail();
-      this.#renderMain();
-      return;
-    }
-
-    const checkboxesHtml = this.#prefs.customGroups.map(g => {
-      const checked = g.itemIds.includes(itemId) ? "checked" : "";
-      const normId = normalizeCustomGroupId(g.id);
-      return `<label class="cl-check-row"><input type="checkbox" name="group" value="${escapeHtml(normId)}" ${checked}><span>${escapeHtml(g.name)}</span></label>`;
-    }).join("");
-
-    const selectedIds = await promptFn.call(DialogV2Class, {
-      modal: true,
-      window: {title: l("CustomGroup.AddItem")},
-      content: `<div class="cl-list">${checkboxesHtml}</div>`,
-      ok: {
-        label: l("Plan.Apply"),
-        callback: (/** @type {Event} */ _ev, /** @type {HTMLButtonElement} */ button) => {
-          const form = button.form;
-          if (!form) return [];
-          return Array.from(form.querySelectorAll('input[name="group"]:checked')).map(node => /** @type {HTMLInputElement} */ (node).value);
-        }
-      }
-    });
-
-    if (!Array.isArray(selectedIds)) return;
-    const chosen = new Set(selectedIds.map(normalizeCustomGroupId));
-    this.#prefs = {
-      ...this.#prefs,
-      customGroups: this.#prefs.customGroups.map(g => {
-        const normId = normalizeCustomGroupId(g.id);
-        const set = new Set(g.itemIds);
-        if (chosen.has(normId)) set.add(itemId);
-        else set.delete(itemId);
-        return {...g, id: normId, itemIds: Array.from(set)};
-      })
-    };
-    await saveUserPreferences(this.#prefs);
-    this.#reloadCatalog();
-    this.#renderRail();
-    this.#renderMain();
+  /**
+   * Persist domain assignments or custom groups and rebuild the page outline.
+   * @param {Partial<Pick<UserPreferences, "moduleDomains" | "customGroups">>} patch
+   */
+  #updateOutlinePrefs(patch) {
+    this.#prefs = {...this.#prefs, ...patch};
+    void saveUserPreferences(this.#prefs);
+    this.#outline = null;
+    this.#renderPage();
   }
 
   /**
@@ -4455,68 +4204,112 @@ export class ConfigLensApp extends BaseApplicationV2 {
   #switchMode(nextMode) {
     const view = this.#requireView();
     if (view.mode === nextMode) return;
-    this.#prefs = {
-      ...this.#prefs,
-      lastSelection: {
-        ...this.#prefs.lastSelection,
-        [view.mode]: view.selectedNavId
-      }
-    };
+    this.#persistViewPreferences();
     view.mode = nextMode;
+    view.query = "";
+    view.activeMatchIndex = -1;
+    view.showWeakMatches = false;
     view.recordingTarget = null;
     view.keyCaptureSearch = false;
     view.capturedSearchCombo = null;
+    view.anchor = this.#prefs.lastAnchors?.[nextMode] ?? null;
     this.#keyLookupResult = null;
     this.#recordingError = null;
-    view.selectedNavId = this.#prefs.lastSelection?.[nextMode] ?? null;
-    this.#ensureValidSelection();
     this.#persistViewPreferences();
     this.#renderAll();
+    if (view.anchor) this.#scrollToAnchor("start");
+    else if (this.#mainEl) this.#mainEl.scrollTop = 0;
+  }
+
+  /** Re-render everything that depends on the visible entry set. */
+  #renderPage() {
+    this.#renderCommandbar();
+    this.#renderMain();
+    this.#renderRail();
+  }
+
+  /** @param {string} value */
+  #onQueryInput(value) {
+    const view = this.#requireView();
+    const wasSearching = view.query.trim().length > 0;
+    if (!wasSearching && value.trim()) {
+      this.#preSearchAnchor = this.#captureTopAnchor();
+    }
+    view.query = value;
+    view.activeMatchIndex = value.trim() ? 0 : -1;
+    view.showWeakMatches = false;
+    view.capturedSearchCombo = null;
+    this.#keyLookupResult = null;
+    if (!value.trim() && wasSearching) {
+      this.#clearSearchPreservingAnchor();
+      return;
+    }
+    this.#renderMain();
+    this.#renderRail();
+    if (this.#mainEl) this.#mainEl.scrollTop = 0;
+  }
+
+  #onFiltersChanged() {
+    this.#persistViewPreferences();
+    this.#renderPage();
+    if (this.#mainEl) this.#mainEl.scrollTop = 0;
+  }
+
+  #resetFilters() {
+    const view = this.#requireView();
+    view.settingsFilter = createDefaultSettingsFilter();
+    view.keybindingsFilter = createDefaultKeybindingsFilter();
+    this.#onFiltersChanged();
   }
 
   /**
-   * Locate a setting, menu, or keybinding inside its owning module in Source Directory.
+   * Leave search and lookup, then reveal an entry in its section on the page.
    * @param {"setting" | "menu" | "keybinding"} kind
    * @param {string} id
-   * @param {string} namespace
    */
-  #locateInModule(kind, id, namespace) {
+  #locateItem(kind, id) {
     const view = this.#requireView();
-    view.mode = kind === "keybinding" ? "keybindings" : "settings";
-    view.navView = "sources";
-    view.selectedNavId = namespace;
+    const catalog = this.#requireCatalog();
+    const targetMode = kind === "keybinding" ? "keybindings" : "settings";
+    if (view.mode !== targetMode) {
+      this.#persistViewPreferences();
+      view.mode = targetMode;
+    }
     view.query = "";
     view.activeMatchIndex = -1;
+    view.keyCaptureSearch = false;
     view.capturedSearchCombo = null;
     this.#keyLookupResult = null;
+    const namespace = kind === "keybinding" ? catalog.keybindings.get(id)?.namespace : (kind === "menu" ? catalog.menus.get(id)?.namespace : catalog.settings.get(id)?.namespace);
     view.anchor = {kind, id, namespace};
     this.#persistViewPreferences();
     this.#renderAll();
-    this.#scrollToAnchor();
+    this.#revealItem(id, "center");
   }
 
   /**
-   * Clear global search while preserving the currently anchored item in its module context.
+   * Clear the search, restore the full page, and keep the selected match in view.
+   * Arrangement and collapsed sections stay as they were before the search.
    */
   #clearSearchPreservingAnchor() {
     const view = this.#requireView();
-    if (this.#lastSearchResult && this.#lastSearchResult.items.length > 0 && view.activeMatchIndex >= 0) {
-      const current = this.#lastSearchResult.items[view.activeMatchIndex];
-      if (current) this.#updateAnchorFromSearchItem(current);
+    const active = this.#visibility?.matchOrder[view.activeMatchIndex];
+    if (view.query.trim() && active) {
+      const catalog = this.#requireCatalog();
+      const record = active.kind === "keybinding"
+        ? catalog.keybindings.get(active.id)
+        : (active.kind === "menu" ? catalog.menus.get(active.id) : catalog.settings.get(active.id));
+      view.anchor = {kind: active.kind, id: active.id, namespace: record?.namespace};
+    } else if (this.#preSearchAnchor) {
+      view.anchor = this.#preSearchAnchor;
     }
+    this.#preSearchAnchor = null;
     view.query = "";
     view.activeMatchIndex = -1;
-    this.#lastSearchResult = null;
-
-    // Anchor preservation: if anchor belongs to a specific namespace, ensure the active view displays that item!
-    if (view.anchor?.namespace && (view.anchor.kind === "setting" || view.anchor.kind === "menu" || view.anchor.kind === "keybinding")) {
-      view.navView = "sources";
-      view.selectedNavId = view.anchor.namespace;
-    }
-
+    view.showWeakMatches = false;
+    this.#renderPage();
+    if (view.anchor) this.#revealItem(view.anchor.id, "center");
     this.#persistViewPreferences();
-    this.#renderAll();
-    this.#scrollToAnchor();
   }
 
   #clearKeyLookup() {
@@ -4526,55 +4319,222 @@ export class ConfigLensApp extends BaseApplicationV2 {
     this.#keyLookupResult = null;
     this.#renderCommandbar();
     this.#renderMain();
+    this.#renderRail();
   }
 
   /** @param {1 | -1} delta */
   #stepSearchMatch(delta) {
-    if (!this.#lastSearchResult || !this.#lastSearchResult.items.length) return;
+    const order = this.#visibility?.matchOrder ?? [];
+    if (!order.length) return;
     const view = this.#requireView();
-    const total = this.#lastSearchResult.items.length;
+    const previous = order[view.activeMatchIndex]?.id ?? null;
     const base = view.activeMatchIndex < 0 ? 0 : view.activeMatchIndex;
-    view.activeMatchIndex = (base + delta + total) % total;
-    const current = this.#lastSearchResult.items[view.activeMatchIndex];
-    if (current) this.#updateAnchorFromSearchItem(current);
+    view.activeMatchIndex = (base + delta + order.length) % order.length;
+    const current = order[view.activeMatchIndex];
+    if (this.#mainEl) {
+      if (previous) this.#findItemEl(previous)?.classList.remove("is-match-active");
+      const target = this.#findItemEl(current.id);
+      target?.classList.add("is-match-active");
+      if (target && typeof target.scrollIntoView === "function") target.scrollIntoView({block: "nearest"});
+    }
     this.#syncSearchNavChrome();
-    this.#renderMain();
-    this.#scrollToActiveMatch();
   }
 
-  /** @param {SearchResultItem} item */
-  #updateAnchorFromSearchItem(item) {
-    this.#requireView().anchor = {
-      kind: item.kind,
-      id: item.id,
-      namespace: item.namespace
-    };
+  /**
+   * @param {string} id
+   * @returns {HTMLElement | null}
+   */
+  #findItemEl(id) {
+    if (!this.#mainEl) return null;
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : id.replace(/"/g, '\\"');
+    return this.#mainEl.querySelector(`[data-item-id="${escaped}"]`);
   }
 
-  #scrollToAnchor() {
+  /**
+   * @param {string} sectionId
+   * @returns {HTMLElement | null}
+   */
+  #findSectionEl(sectionId) {
+    if (!this.#mainEl) return null;
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(sectionId) : sectionId.replace(/"/g, '\\"');
+    return this.#mainEl.querySelector(`.cl-section[data-section-id="${escaped}"]`);
+  }
+
+  /**
+   * The first entry whose row is at the top of the scrolled page.
+   * @returns {WorkbenchAnchor | null}
+   */
+  #captureTopAnchor() {
+    if (!this.#mainEl || !this.#view || this.#view.query.trim() || this.#view.capturedSearchCombo) return null;
+    const rows = /** @type {NodeListOf<HTMLElement>} */ (this.#mainEl.querySelectorAll("[data-item-id]"));
+    if (!rows.length) return null;
+    const top = this.#mainEl.getBoundingClientRect().top;
+    for (const row of rows) {
+      const rect = row.getBoundingClientRect();
+      if (rect.height === 0 && rect.top === 0) break;
+      if (rect.bottom > top + 48) {
+        const kind = /** @type {WorkbenchAnchor["kind"]} */ (row.dataset.itemKind);
+        const id = row.dataset.itemId ?? "";
+        if (!id || (kind !== "setting" && kind !== "menu" && kind !== "keybinding")) return null;
+        return {kind, id, namespace: row.closest(".cl-section")?.getAttribute("data-namespace") ?? undefined};
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Scroll an entry into view, expanding its section when it is collapsed.
+   * @param {string} id
+   * @param {ScrollLogicalPosition} [block]
+   */
+  #revealItem(id, block = "center") {
+    const view = this.#requireView();
+    let target = this.#findItemEl(id);
+    if (!target) {
+      const outline = this.#getOutline();
+      const section = outline.sections.find(s => s.settingIds.includes(id) || s.menuIds.includes(id) || s.keybindingIds.includes(id));
+      if (!section) return;
+      const key = `${view.mode}:${section.id}`;
+      if (view.collapsedSections.has(key)) {
+        view.collapsedSections.delete(key);
+        this.#refreshSection(section.id);
+        this.#renderRail();
+      } else if (view.mode === "settings" && section.keybindingIds.includes(id)) {
+        view.expandedKeybindingSections.add(section.id);
+        this.#refreshSection(section.id);
+      }
+      target = this.#findItemEl(id);
+    }
+    if (target && typeof target.scrollIntoView === "function") target.scrollIntoView({block});
+    this.#updateScrollSpy();
+  }
+
+  /** @param {ScrollLogicalPosition} [block] */
+  #scrollToAnchor(block = "start") {
     const anchor = this.#view?.anchor;
-    if (!anchor || !this.#mainEl) return;
-    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
-      ? CSS.escape(anchor.id)
-      : anchor.id.replace(/"/g, '\\"');
-    const target = this.#mainEl.querySelector(`[data-item-id="${escaped}"]`);
-    if (target && typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({block: "nearest"});
+    if (!anchor) return;
+    this.#revealItem(anchor.id, block);
+  }
+
+  /**
+   * Scroll a section header to the top, expanding the section first.
+   * @param {string} sectionId
+   */
+  #scrollToSection(sectionId) {
+    const view = this.#requireView();
+    const key = `${view.mode}:${sectionId}`;
+    if (view.collapsedSections.has(key) && !this.#visibility?.active) {
+      view.collapsedSections.delete(key);
+      this.#persistViewPreferences();
+      this.#refreshSection(sectionId);
+    }
+    const target = this.#findSectionEl(sectionId);
+    if (target && typeof target.scrollIntoView === "function") target.scrollIntoView({block: "start"});
+    view.activeSectionId = sectionId;
+    this.#updateScrollSpy();
+  }
+
+  /** @param {string} namespace */
+  #scrollToNamespace(namespace) {
+    const section = this.#getOutline().sections.find(s => s.namespace === namespace);
+    if (section) this.#scrollToSection(section.id);
+  }
+
+  /** @param {string} groupId */
+  #scrollToGroup(groupId) {
+    if (!this.#mainEl) return;
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(groupId) : groupId.replace(/"/g, '\\"');
+    const target = this.#mainEl.querySelector(`.cl-group-heading[data-group-id="${escaped}"]`);
+    if (target && typeof target.scrollIntoView === "function") target.scrollIntoView({block: "start"});
+    this.#updateScrollSpy();
+  }
+
+  /** Highlight the outline entry of the section at the top of the scrolled page. */
+  #updateScrollSpy() {
+    if (!this.#mainEl || !this.#view) return;
+    const sections = /** @type {NodeListOf<HTMLElement>} */ (this.#mainEl.querySelectorAll(".cl-section"));
+    if (!sections.length) return;
+    const top = this.#mainEl.getBoundingClientRect().top + 8;
+    let current = sections[0].dataset.sectionId ?? null;
+    for (const section of sections) {
+      if (section.getBoundingClientRect().top <= top) current = section.dataset.sectionId ?? current;
+      else break;
+    }
+    if (!current || current === this.#view.activeSectionId) return;
+    this.#railItems.get(this.#view.activeSectionId ?? "")?.classList.remove("is-active");
+    this.#view.activeSectionId = current;
+    const item = this.#railItems.get(current);
+    if (item) {
+      item.classList.add("is-active");
+      if (typeof item.scrollIntoView === "function") item.scrollIntoView({block: "nearest"});
     }
   }
 
-  #scrollToActiveMatch() {
-    const target = this.#mainEl?.querySelector(".is-match-active");
-    if (target && typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({block: "nearest"});
+  /**
+   * Rebuild the rows of specific entries in place, keeping scroll position and
+   * keyboard focus inside the rebuilt row.
+   * @param {readonly string[]} ids
+   */
+  #refreshItems(ids) {
+    const catalog = this.#requireCatalog();
+    const vis = this.#visibility;
+    const liveConflicts = this.#getLiveConflicts();
+    const activeId = vis?.matchOrder[this.#requireView().activeMatchIndex]?.id ?? null;
+    for (const id of ids) {
+      const current = this.#findItemEl(id);
+      if (!current) continue;
+      const focused = document.activeElement && current.contains(document.activeElement)
+        ? /** @type {HTMLElement} */ (document.activeElement)
+        : null;
+      const focusKey = focused?.dataset.settingInput ? `[data-setting-input="${focused.dataset.settingInput}"]` : (focused?.dataset.action ? `[data-action="${focused.dataset.action}"]` : null);
+      const searchItem = vis?.items.get(id);
+      /** @type {HTMLElement | null} */
+      let next = null;
+      if (current.dataset.itemKind === "setting") {
+        const setting = catalog.settings.get(id);
+        if (setting) next = this.#buildSettingRow(setting, {searchItem});
+      } else if (current.dataset.itemKind === "menu") {
+        const menu = catalog.menus.get(id);
+        if (menu) next = this.#buildMenuRow(menu, {searchItem});
+      } else {
+        const kb = catalog.keybindings.get(id);
+        if (kb) next = this.#buildKeybindingRow(kb, liveConflicts, {searchItem});
+      }
+      if (!next) continue;
+      if (id === activeId) next.classList.add("is-match-active");
+      current.replaceWith(next);
+      dismissDetachedTooltip();
+      if (focusKey) /** @type {HTMLElement | null} */ (next.querySelector(focusKey))?.focus();
     }
   }
 
-  #afterPlanChange() {
-    this.#renderRail();
-    this.#renderMain();
+  /**
+   * Refresh the UI after the change plan changed. When only specific settings
+   * changed and no search or filter is active, their rows and section headers are
+   * rebuilt in place; otherwise the page re-renders.
+   * @param {readonly string[]} [changedIds]
+   */
+  #afterPlanChange(changedIds) {
+    const view = this.#requireView();
+    if (changedIds?.length && !this.#visibility?.active && view.mode === "settings") {
+      this.#refreshItems(changedIds);
+      const liveConflicts = this.#getLiveConflicts();
+      const touched = new Set(changedIds.map(id => this.#findItemEl(id)?.closest(".cl-section")?.getAttribute("data-section-id")).filter(Boolean));
+      for (const sectionId of touched) {
+        const section = this.#sectionById.get(/** @type {string} */ (sectionId));
+        const sectionEl = this.#findSectionEl(/** @type {string} */ (sectionId));
+        const head = sectionEl?.querySelector(".cl-section__head");
+        if (section && head && this.#visibility) {
+          head.replaceWith(this.#buildSectionHeader(section, this.#visibility, false, liveConflicts));
+        }
+      }
+      this.#renderRail();
+    } else {
+      this.#renderMain();
+      this.#renderRail();
+    }
     this.#renderFooter();
-    if (this.#requireView().drawerOpen === "plan") {
+    if (view.drawerOpen === "plan") {
       this.#renderDrawer();
     }
   }
