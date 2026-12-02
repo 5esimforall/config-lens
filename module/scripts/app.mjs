@@ -434,6 +434,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
   #preSearchAnchor = null;
   /** @type {Map<string, HTMLElement>} */
   #railItems = new Map();
+  /** @type {string | null} */
+  #renderedRailKey = null;
   #scrollSpyFrame = 0;
   /** @type {ReloadImpactSummary | null} */
   #pendingReloadNotice = null;
@@ -652,6 +654,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       document.removeEventListener("keydown", this.#boundKeydown, true);
       this.#boundKeydown = null;
     }
+    this.#renderedRailKey = null;
     if (activeApp === this) activeApp = null;
   }
 
@@ -978,11 +981,12 @@ export class ConfigLensApp extends BaseApplicationV2 {
   /*  Full & Partial Rendering                                                  */
   /* -------------------------------------------------------------------------- */
 
-  #renderAll() {
+  /** @param {{ resetRailScroll?: boolean }} [options] */
+  #renderAll({resetRailScroll = false} = {}) {
     this.#renderTopbar();
     this.#renderCommandbar();
     this.#renderMain();
-    this.#renderRail();
+    this.#renderRail({resetScroll: resetRailScroll});
     this.#renderReloadBanner();
     this.#renderFooter();
     this.#renderDrawer();
@@ -1367,12 +1371,17 @@ export class ConfigLensApp extends BaseApplicationV2 {
     return group.label || group.id;
   }
 
-  #renderRail() {
+  /** @param {{ resetScroll?: boolean }} [options] */
+  #renderRail({resetScroll = false} = {}) {
     if (!this.#railEl) return;
     const view = this.#requireView();
     const outline = this.#getOutline();
     const liveConflicts = this.#getLiveConflicts();
     const vis = this.#visibility;
+    const railKey = `${view.mode}:${view.arrangement}`;
+    const prevOutlineTop = !resetScroll && this.#renderedRailKey === railKey
+      ? (/** @type {HTMLElement | null} */ (this.#railEl.querySelector(".cl-outline"))?.scrollTop ?? 0)
+      : 0;
 
     const switcher = el("div", "cl-arrangement");
     switcher.setAttribute("role", "radiogroup");
@@ -1449,6 +1458,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
 
     this.#railItems = items;
     this.#railEl.replaceChildren(switcher, list);
+    list.scrollTop = prevOutlineTop;
+    this.#renderedRailKey = railKey;
     dismissDetachedTooltip();
   }
 
@@ -1460,7 +1471,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     view.arrangement = arrangement;
     this.#persistViewPreferences();
     this.#renderMain();
-    this.#renderRail();
+    this.#renderRail({resetScroll: true});
     if (anchor) {
       view.anchor = anchor;
       this.#revealItem(anchor.id, "start");
@@ -1555,6 +1566,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
 
   #renderMain() {
     if (!this.#mainEl) return;
+    const prevMainScroll = this.#mainEl.scrollTop;
     const catalog = this.#requireCatalog();
     const view = this.#requireView();
     const liveConflicts = this.#getLiveConflicts();
@@ -1587,6 +1599,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
         }
       }
       this.#mainEl.replaceChildren(...nodes);
+      this.#mainEl.scrollTop = prevMainScroll;
       dismissDetachedTooltip();
       return;
     }
@@ -1640,6 +1653,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     }
 
     this.#mainEl.replaceChildren(...nodes);
+    this.#mainEl.scrollTop = prevMainScroll;
     dismissDetachedTooltip();
     this.#syncSearchNavChrome();
     this.#updateScrollSpy();
@@ -3158,6 +3172,32 @@ export class ConfigLensApp extends BaseApplicationV2 {
       return;
     }
 
+    const escapeAttr = (/** @type {string} */ value) => String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const prevDrawer = /** @type {HTMLElement | null} */ (this.#drawerBackdropEl.querySelector(".cl-drawer"));
+    const prevBodyScroll = /** @type {HTMLElement | null} */ (prevDrawer?.querySelector(".cl-drawer__body"))?.scrollTop ?? 0;
+    const prevNestedScrolls = prevDrawer
+      ? Array.from(prevDrawer.querySelectorAll(".cl-list")).map(node => node.scrollTop)
+      : [];
+    const activeEl = typeof HTMLElement !== "undefined"
+      && document.activeElement instanceof HTMLElement
+      && this.#drawerBackdropEl.contains(document.activeElement)
+      ? document.activeElement
+      : null;
+    /** @type {string | null} */
+    let focusSelector = null;
+    if (activeEl) {
+      if (activeEl.dataset.orphanKey) {
+        focusSelector = `input[data-orphan-key="${escapeAttr(activeEl.dataset.orphanKey)}"]`;
+      } else {
+        const entryId = activeEl.closest("tr[data-snapshot-entry-id]")?.getAttribute("data-snapshot-entry-id");
+        if (entryId) {
+          focusSelector = `tr[data-snapshot-entry-id="${escapeAttr(entryId)}"] input[type="checkbox"]`;
+        } else if (activeEl.dataset.action) {
+          focusSelector = `[data-action="${escapeAttr(activeEl.dataset.action)}"]`;
+        }
+      }
+    }
+
     this.#drawerBackdropEl.hidden = false;
     let content;
     if (view.drawerOpen === "plan") {
@@ -3170,6 +3210,23 @@ export class ConfigLensApp extends BaseApplicationV2 {
       content = this.#buildMouseDrawer();
     }
     this.#drawerBackdropEl.replaceChildren(content);
+
+    const sameDrawer = Boolean(
+      prevDrawer
+      && prevDrawer.dataset.drawer === content.dataset.drawer
+      && prevDrawer.dataset.snapshotTab === content.dataset.snapshotTab
+    );
+    if (sameDrawer) {
+      const nextBody = /** @type {HTMLElement | null} */ (content.querySelector(".cl-drawer__body"));
+      if (nextBody) nextBody.scrollTop = prevBodyScroll;
+      const nextNested = content.querySelectorAll(".cl-list");
+      for (let i = 0; i < prevNestedScrolls.length && i < nextNested.length; i++) {
+        nextNested[i].scrollTop = prevNestedScrolls[i];
+      }
+      if (focusSelector) {
+        /** @type {HTMLElement | null} */ (content.querySelector(focusSelector))?.focus({preventScroll: true});
+      }
+    }
   }
 
   #buildPlanDrawer() {
@@ -3300,6 +3357,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     const catalog = this.#requireCatalog();
     const drawer = el("section", "cl-drawer");
     drawer.dataset.drawer = "snapshots";
+    drawer.dataset.snapshotTab = this.#snapshotTab;
 
     const head = el("div", "cl-drawer__head");
     head.append(el("h3", "cl-drawer__title", l("Snapshot.Title")));
@@ -3911,6 +3969,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       const row = el("label", "cl-check-row");
       const cb = el("input");
       cb.type = "checkbox";
+      cb.dataset.orphanKey = scopedId;
       cb.checked = this.#orphanSelected.has(scopedId);
       cb.disabled = !entry.canDelete;
       cb.addEventListener("change", () => {
@@ -4216,7 +4275,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     this.#keyLookupResult = null;
     this.#recordingError = null;
     this.#persistViewPreferences();
-    this.#renderAll();
+    this.#renderAll({resetRailScroll: true});
     if (view.anchor) this.#scrollToAnchor("start");
     else if (this.#mainEl) this.#mainEl.scrollTop = 0;
   }
@@ -4504,7 +4563,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       if (id === activeId) next.classList.add("is-match-active");
       current.replaceWith(next);
       dismissDetachedTooltip();
-      if (focusKey) /** @type {HTMLElement | null} */ (next.querySelector(focusKey))?.focus();
+      if (focusKey) /** @type {HTMLElement | null} */ (next.querySelector(focusKey))?.focus({preventScroll: true});
     }
   }
 

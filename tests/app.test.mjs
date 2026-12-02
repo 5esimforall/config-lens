@@ -1283,3 +1283,112 @@ test("preferences saved by the old four-view layout normalize to the single-page
   assert.equal(prefs.lastFilters.keybindings.conflictsOnly, false);
   assert.equal("lastNavView" in prefs || "lastSelection" in prefs || "collapsedGroups" in prefs, false);
 });
+
+test("preserves outline, main, and drawer scroll positions across edits and drawer toggles", async () => {
+  setupMockWorld({isGM: true, lang: "en"});
+  const app = await openConfigLens({mode: "settings"});
+
+  const mainEl = app.element.querySelector(".cl-main");
+  assert.ok(mainEl);
+  const origMainReplace = mainEl.replaceChildren.bind(mainEl);
+  mainEl.replaceChildren = (...nodes) => {
+    mainEl.scrollTop = 0;
+    return origMainReplace(...nodes);
+  };
+
+  // 1. Editing a setting preserves outline rail scroll even though #renderRail replaces .cl-outline
+  const outlineBefore = app.element.querySelector(".cl-outline");
+  assert.ok(outlineBefore);
+  outlineBefore.scrollTop = 180;
+  const autoRollToggle = app.element.querySelector('[data-item-id="combat-mod.autoRoll"] input[type="checkbox"]');
+  assert.ok(autoRollToggle);
+  autoRollToggle.checked = true;
+  autoRollToggle.dispatchEvent(new Event("change", {bubbles: true}));
+  assert.equal(app.element.querySelector(".cl-outline")?.scrollTop, 180);
+
+  // 2. While filtered (which triggers full #renderMain rebuild), editing a setting preserves .cl-main.scrollTop
+  const searchInput = app.element.querySelector(".cl-search input");
+  searchInput.value = "combat";
+  searchInput.dispatchEvent(new Event("input", {bubbles: true}));
+  mainEl.scrollTop = 260;
+  const autoRollFiltered = app.element.querySelector('[data-item-id="combat-mod.autoRoll"] input[type="checkbox"]');
+  assert.ok(autoRollFiltered);
+  autoRollFiltered.checked = false;
+  autoRollFiltered.dispatchEvent(new Event("change", {bubbles: true}));
+  assert.equal(mainEl.scrollTop, 260);
+
+  // Keybindings recording start calls #renderMain() and also preserves .cl-main.scrollTop
+  app.element.querySelector('button[data-action="switch-mode"][data-mode="keybindings"]').click();
+  assert.equal(app.element.querySelector(".cl-outline")?.scrollTop, 0);
+  mainEl.scrollTop = 240;
+  const recordBtn = app.element.querySelector('button[data-action="add-keybinding"]');
+  assert.ok(recordBtn);
+  recordBtn.click();
+  assert.equal(mainEl.scrollTop, 240);
+
+  // Typing a search query explicitly resets .cl-main.scrollTop to top
+  const kbSearch = app.element.querySelector(".cl-search input");
+  kbSearch.value = "quick";
+  kbSearch.dispatchEvent(new Event("input", {bubbles: true}));
+  assert.equal(mainEl.scrollTop, 0);
+
+  // 3. Orphans drawer preserves .cl-drawer__body.scrollTop and focused checkbox across selection toggles
+  app.applyOpenOptions({drawer: "orphans"});
+  const orphanBody = app.element.querySelector('section[data-drawer="orphans"] .cl-drawer__body');
+  assert.ok(orphanBody);
+  orphanBody.scrollTop = 220;
+  const orphanCb = orphanBody.querySelector('input[data-orphan-key]');
+  assert.ok(orphanCb);
+  const orphanKey = orphanCb.dataset.orphanKey;
+  orphanCb.focus();
+  orphanCb.checked = true;
+  orphanCb.dispatchEvent(new Event("change", {bubbles: true}));
+  assert.equal(app.element.querySelector('section[data-drawer="orphans"] .cl-drawer__body')?.scrollTop, 220);
+  assert.equal(document.activeElement?.getAttribute("data-orphan-key"), orphanKey);
+
+  app.element.querySelector('button[data-action="orphan-select-all"]')?.click();
+  assert.equal(app.element.querySelector('section[data-drawer="orphans"] .cl-drawer__body')?.scrollTop, 220);
+
+  // 4. Snapshot Import drawer preserves .cl-drawer__body.scrollTop across Select All/None/checkbox, resets on tab switch
+  app.element.querySelector('button[data-action="open-snapshots-drawer"]').click();
+  app.element.querySelector('button[data-snapshot-tab="import"]').click();
+  const ta = app.element.querySelector('textarea[data-role="snapshot-import-text"]');
+  ta.value = JSON.stringify({
+    schemaVersion: 1,
+    producer: "config-lens",
+    moduleVersion: "0.1.0",
+    createdAt: new Date().toISOString(),
+    worldId: "other",
+    systemId: "dnd5e",
+    foundryVersion: "13.351",
+    label: "Scroll Diff Snapshot",
+    preset: "all",
+    filters: {modules: [], scopes: ["world", "client"], modifiedOnly: false, includeKeybindings: true},
+    settings: {
+      "combat-mod.autoRoll": {namespace: "combat-mod", key: "autoRoll", scope: "world", value: true}
+    },
+    keybindings: {}
+  });
+  ta.dispatchEvent(new Event("input", {bubbles: true}));
+  app.element.querySelector('button[data-action="inspect-snapshot-diff"]').click();
+
+  const importBody = app.element.querySelector('section[data-drawer="snapshots"] .cl-drawer__body');
+  assert.ok(importBody);
+  importBody.scrollTop = 175;
+  app.element.querySelector('button[data-action="snapshot-select-none"]').click();
+  assert.equal(app.element.querySelector('section[data-drawer="snapshots"] .cl-drawer__body')?.scrollTop, 175);
+
+  const rowCb = app.element.querySelector('tr[data-snapshot-entry-id="combat-mod.autoRoll"] input[type="checkbox"]');
+  assert.ok(rowCb);
+  rowCb.focus();
+  rowCb.checked = true;
+  rowCb.dispatchEvent(new Event("change", {bubbles: true}));
+  assert.equal(app.element.querySelector('section[data-drawer="snapshots"] .cl-drawer__body')?.scrollTop, 175);
+  assert.equal(document.activeElement?.closest("tr")?.getAttribute("data-snapshot-entry-id"), "combat-mod.autoRoll");
+
+  // Switching snapshot tab resets drawer body scroll to top
+  app.element.querySelector('button[data-snapshot-tab="export"]').click();
+  assert.equal(app.element.querySelector('section[data-drawer="snapshots"] .cl-drawer__body')?.scrollTop, 0);
+
+  await app.close({allowUnsaved: true});
+});
