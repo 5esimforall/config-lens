@@ -25,11 +25,12 @@
 - `module/scripts/storage-adapter.mjs`：Foundry 原生设置/按键读写、双语回退提取与个人偏好持久化壳层。
 - `module/scripts/app.mjs`：Foundry V13 `ApplicationV2` 双模式单页工作台界面、大纲、页内筛选与交互。
 - `module/scripts/main.mjs`：模组设置、侧栏原生入口接管、快捷键、公开 API 与可选工作区模组衔接。
-- `module/styles/config-lens.css`：适配 Foundry 明暗主题的工作台样式。
+- `module/styles/config-lens.css`：工作台组件样式，颜色只取共享灰紫主题的 `--bf-*` 令牌，同一套规则覆盖 Foundry 明暗两种配色。
+- `module/styles/shared/theme.css`：由同级 [Bifrost](../bifrost/README.md#界面主题) 同步生成的共享主题，提供色板、窗口外框与原生控件配色；Bifrost 源文件更新后运行 `pnpm run sync:shared`。
 - `module/lang/`：`en.json` 与 `cn.json` 双语本地化资源。
 - `types/`：TypeScript 领域契约与 `fvtt-types` 配置扩展（不进入发行包）。
 - `tests/`：纯领域逻辑与 `jsdom` 界面集成测试。
-- `tools/`：`check-lang.mjs` 本地化校验与 `package.mjs` 发行打包脚本。
+- `tools/`：`check-lang.mjs` 本地化校验、`sync-shared.mjs` 共享主题同步与 `package.mjs` 发行打包脚本。
 
 ## 开发与验证
 
@@ -42,7 +43,7 @@ pnpm run check
 ```
 
 - `pnpm test`：运行纯领域逻辑与 `jsdom` 集成测试。
-- `pnpm run check`：依次执行本地化键校验（`tools/check-lang.mjs`）、全部脚本语法检查（`node --check`）及静态类型检查（`tsc --noEmit`）。
+- `pnpm run check`：依次执行共享主题零漂移校验（`tools/sync-shared.mjs --check`，缺少同级 `bifrost` 检出时跳过）、本地化键校验（`tools/check-lang.mjs`）、全部脚本语法检查（`node --check`）及静态类型检查（`tsc --noEmit`）。
 - 实机界面验证通过工作区根目录的 `tools/fvtt-dev.mjs` 在隔离 Foundry V13 实例中进行，不修改用户世界数据。
 
 ## 打包与部署

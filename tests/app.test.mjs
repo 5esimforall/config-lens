@@ -1052,7 +1052,7 @@ test("edits refresh only their row, modified flags follow drafts, and secondary 
   // Stars update in place and stay visible without hover.
   reverted.querySelector('button[data-action="toggle-star"]').click();
   const starred = app.element.querySelector('[data-item-id="ui-mod.compactSidebar"] .cl-star-btn');
-  assert.ok(starred.classList.contains("is-starred"));
+  assert.equal(starred.getAttribute("aria-pressed"), "true");
   assert.ok(game.settings.get("config-lens", "userPrefs")?.starredSettings.includes("ui-mod.compactSidebar"));
 
   // Filter chips persist with the window state and scroll the page to the top.

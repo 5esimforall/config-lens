@@ -238,6 +238,7 @@ function setTooltip(node, text) {
  *   className?: string,
  *   tooltip?: string | null,
  *   pressed?: boolean | null,
+ *   expanded?: boolean | null,
  *   disabled?: boolean
  * }} [options]
  * @returns {HTMLButtonElement}
@@ -252,6 +253,9 @@ function btn(options = {}) {
   }
   if (options.pressed !== null && options.pressed !== undefined) {
     node.setAttribute("aria-pressed", String(options.pressed));
+  }
+  if (options.expanded !== null && options.expanded !== undefined) {
+    node.setAttribute("aria-expanded", String(options.expanded));
   }
   if (options.disabled) node.disabled = true;
   if (options.iconClass) node.append(ic(options.iconClass));
@@ -386,7 +390,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
   static DEFAULT_OPTIONS = {
     id: "config-lens-app",
     tag: "div",
-    classes: ["config-lens-app"],
+    classes: ["config-lens-app", "bifrost-theme"],
     window: {
       title: "CONFIGLENS.Title",
       icon: "fa-solid fa-sliders",
@@ -612,6 +616,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       if (typeof DialogV2Class?.confirm === "function") {
         const proceed = await DialogV2Class.confirm({
           modal: true,
+          classes: ["config-lens-dialog", "bifrost-theme"],
           window: {title: l("Plan.UnsavedCloseTitle")},
           content: `<p>${escapeHtml(t("Plan.UnsavedCloseBody", {count: summary.totalCount}))}</p>`,
           yes: {label: l("Plan.DiscardAndClose")},
@@ -1001,7 +1006,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     switcher.setAttribute("role", "tablist");
     switcher.setAttribute("aria-label", l("Mode.Label"));
 
-    const settingsBtn = el("button", `cl-mode-btn${view.mode === "settings" ? " is-active" : ""}`);
+    const settingsBtn = el("button", "cl-mode-btn");
     settingsBtn.type = "button";
     settingsBtn.dataset.action = "switch-mode";
     settingsBtn.dataset.mode = "settings";
@@ -1014,7 +1019,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     );
     settingsBtn.addEventListener("click", () => this.#switchMode("settings"));
 
-    const kbBtn = el("button", `cl-mode-btn${view.mode === "keybindings" ? " is-active" : ""}`);
+    const kbBtn = el("button", "cl-mode-btn");
     kbBtn.type = "button";
     kbBtn.dataset.action = "switch-mode";
     kbBtn.dataset.mode = "keybindings";
@@ -1035,7 +1040,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       action: "toggle-troubleshoot",
       iconClass: "fa-solid fa-bug",
       label: l("Troubleshoot.Toggle"),
-      className: `cl-btn${view.troubleshootMode ? " cl-btn--active" : " cl-btn--quiet"}`,
+      className: "cl-btn cl-btn--quiet",
       tooltip: l("Troubleshoot.Tooltip"),
       pressed: view.troubleshootMode
     });
@@ -1054,7 +1059,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
         action: "open-mouse-drawer",
         iconClass: "fa-solid fa-computer-mouse",
         label: l("Footer.MouseRef"),
-        className: `cl-btn${view.drawerOpen === "mouse" ? " cl-btn--active" : " cl-btn--quiet"}`
+        className: "cl-btn cl-btn--quiet",
+        expanded: view.drawerOpen === "mouse"
       });
       mouseBtn.addEventListener("click", () => this.#toggleDrawer("mouse"));
       tools.append(mouseBtn);
@@ -1064,7 +1070,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
       action: "open-snapshots-drawer",
       iconClass: "fa-solid fa-box-archive",
       label: l("Footer.Snapshots"),
-      className: `cl-btn${view.drawerOpen === "snapshots" ? " cl-btn--active" : " cl-btn--quiet"}`
+      className: "cl-btn cl-btn--quiet",
+      expanded: view.drawerOpen === "snapshots"
     });
     snapshotsBtn.addEventListener("click", () => this.#toggleDrawer("snapshots"));
     tools.append(snapshotsBtn);
@@ -1073,7 +1080,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
       action: "open-orphans-drawer",
       iconClass: "fa-solid fa-broom",
       label: l("Footer.Orphans"),
-      className: `cl-btn${view.drawerOpen === "orphans" ? " cl-btn--active" : " cl-btn--quiet"}`
+      className: "cl-btn cl-btn--quiet",
+      expanded: view.drawerOpen === "orphans"
     });
     orphansBtn.addEventListener("click", () => {
       if (view.drawerOpen !== "orphans") this.#refreshOrphans();
@@ -1157,7 +1165,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       action: "toggle-key-capture-search",
       iconClass: "fa-solid fa-keyboard",
       label: view.keyCaptureSearch ? l("Search.KeyCaptureActive") : l("Search.KeyCaptureToggle"),
-      className: `cl-btn${view.keyCaptureSearch || view.capturedSearchCombo ? " cl-btn--active" : ""}`,
+      className: "cl-btn",
       tooltip: l("Search.KeyCapturePrompt"),
       pressed: view.keyCaptureSearch
     });
@@ -1186,7 +1194,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       ];
       for (const spec of scopeSpecs) {
         const active = f.scopes.includes(spec.scope);
-        const chip = el("button", `cl-chip ${spec.cls}${active ? " is-active" : ""}`, spec.label);
+        const chip = el("button", `cl-chip ${spec.cls}`, spec.label);
         chip.type = "button";
         chip.dataset.filterScope = spec.scope;
         chip.setAttribute("aria-pressed", String(active));
@@ -1214,7 +1222,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       for (const spec of toggles) {
         if (spec.gmOnly && !catalog.isGM) continue;
         const active = Boolean(f[spec.key]);
-        const chip = el("button", `cl-chip${active ? " is-active" : ""}`, spec.label);
+        const chip = el("button", "cl-chip", spec.label);
         chip.type = "button";
         chip.dataset.filterFlag = spec.key;
         chip.setAttribute("aria-pressed", String(active));
@@ -1246,7 +1254,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
       ];
       for (const spec of toggles) {
         const active = Boolean(f[spec.key]);
-        const chip = el("button", `cl-chip${spec.danger ? " cl-chip--danger" : ""}${active ? " is-active" : ""}`, spec.label);
+        const chip = el("button", `cl-chip${spec.danger ? " cl-chip--danger" : ""}`, spec.label);
         chip.type = "button";
         chip.dataset.filterFlag = spec.key;
         chip.setAttribute("aria-pressed", String(active));
@@ -1394,7 +1402,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     ];
     for (const spec of specs) {
       const active = view.arrangement === spec.id;
-      const option = el("button", `cl-arrangement__option${active ? " is-active" : ""}`);
+      const option = el("button", "cl-arrangement__option");
       option.type = "button";
       option.dataset.arrangement = spec.id;
       option.setAttribute("role", "radio");
@@ -1430,8 +1438,9 @@ export class ConfigLensApp extends BaseApplicationV2 {
         const stats = this.#sectionStats(section, liveConflicts);
         const hits = vis?.active ? (vis.sectionCounts.get(section.id) ?? 0) : null;
         const isActive = view.activeSectionId === section.id;
-        const item = el("button", `cl-outline__item${isActive ? " is-active" : ""}${hits === 0 ? " is-dimmed" : ""}`);
+        const item = el("button", `cl-outline__item${hits === 0 ? " is-dimmed" : ""}`);
         item.type = "button";
+        if (isActive) item.setAttribute("aria-current", "location");
         item.dataset.sectionId = section.id;
         item.style.setProperty("--depth", String(section.depth));
         const label = el("span", "cl-outline__label", this.#sectionTitle(section));
@@ -3025,7 +3034,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
       action: "toggle-plan-drawer",
       iconClass: "fa-solid fa-list-check",
       label: l("Plan.ToggleDrawer"),
-      className: `cl-btn cl-btn--xs${view.drawerOpen === "plan" ? " cl-btn--active" : ""}`,
+      className: "cl-btn cl-btn--xs",
+      expanded: view.drawerOpen === "plan",
       disabled: summary.totalCount === 0 && this.#recentChanges.length === 0 && view.drawerOpen !== "plan"
     });
     reviewBtn.addEventListener("click", () => this.#toggleDrawer("plan"));
@@ -3120,6 +3130,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
               .join("");
             const reloadNow = await DialogV2Class.confirm({
               modal: true,
+              classes: ["config-lens-dialog", "bifrost-theme"],
               window: {title: l("Plan.ReloadPromptTitle")},
               content: `<p>${escapeHtml(l("Plan.ReloadPromptBody"))}</p><ul>${listHtml}</ul>`,
               yes: {label: l("Plan.ReloadNow")},
@@ -3383,7 +3394,8 @@ export class ConfigLensApp extends BaseApplicationV2 {
     for (const spec of tabSpecs) {
       const tb = btn({
         label: spec.label,
-        className: `cl-btn cl-btn--xs${this.#snapshotTab === spec.id ? " cl-btn--active" : " cl-btn--quiet"}`
+        className: "cl-btn cl-btn--xs cl-btn--quiet",
+        pressed: this.#snapshotTab === spec.id
       });
       tb.dataset.snapshotTab = spec.id;
       tb.addEventListener("click", () => {
@@ -3449,8 +3461,9 @@ export class ConfigLensApp extends BaseApplicationV2 {
     ];
     for (const p of presets) {
       if (p.gmOnly && !catalog.isGM) continue;
-      const chip = el("button", `cl-chip${this.#exportPreset === p.id ? " is-active" : ""}`, p.label);
+      const chip = el("button", "cl-chip", p.label);
       chip.type = "button";
+      chip.setAttribute("aria-pressed", String(this.#exportPreset === p.id));
       chip.dataset.exportPreset = p.id;
       chip.addEventListener("click", () => {
         this.#exportPreset = p.id;
@@ -3998,6 +4011,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     if (typeof DialogV2Class?.confirm === "function") {
       const ok = await DialogV2Class.confirm({
         modal: true,
+        classes: ["config-lens-dialog", "bifrost-theme"],
         window: {title: l("Orphan.ConfirmDeleteTitle")},
         content: `<p>${escapeHtml(t("Orphan.ConfirmDeleteBody", {count}))}</p>`,
         yes: {label: t("Orphan.DeleteSelected", {count})},
@@ -4083,7 +4097,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
    * @param {boolean} starred
    */
   #buildStarButton(kind, id, starred) {
-    const node = el("button", `cl-star-btn${starred ? " is-starred" : ""}`);
+    const node = el("button", "cl-star-btn");
     node.type = "button";
     node.dataset.action = "toggle-star";
     node.dataset.starKind = kind;
@@ -4159,6 +4173,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     if (typeof promptFn !== "function") return;
     const choice = await promptFn.call(DialogV2Class, {
       modal: true,
+      classes: ["config-lens-dialog", "bifrost-theme"],
       window: {title: t("Section.MoveDomainTitle", {module: this.#sectionTitle(section)})},
       content,
       ok: {
@@ -4241,6 +4256,7 @@ export class ConfigLensApp extends BaseApplicationV2 {
     if (typeof promptFn === "function") {
       const val = await promptFn.call(DialogV2Class, {
         modal: true,
+        classes: ["config-lens-dialog", "bifrost-theme"],
         window: {title},
         content: `<input type="text" name="groupName" value="${escapeHtml(initialValue)}" placeholder="${escapeHtml(placeholder)}" autofocus style="width:100%">`,
         ok: {
@@ -4520,11 +4536,11 @@ export class ConfigLensApp extends BaseApplicationV2 {
       else break;
     }
     if (!current || current === this.#view.activeSectionId) return;
-    this.#railItems.get(this.#view.activeSectionId ?? "")?.classList.remove("is-active");
+    this.#railItems.get(this.#view.activeSectionId ?? "")?.removeAttribute("aria-current");
     this.#view.activeSectionId = current;
     const item = this.#railItems.get(current);
     if (item) {
-      item.classList.add("is-active");
+      item.setAttribute("aria-current", "location");
       if (typeof item.scrollIntoView === "function") item.scrollIntoView({block: "nearest"});
     }
   }

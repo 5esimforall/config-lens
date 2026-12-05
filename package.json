@@ -6,7 +6,8 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "typecheck": "tsc --noEmit",
-    "check": "node tools/check-lang.mjs && node --check module/scripts/catalog.mjs && node --check module/scripts/outline.mjs && node --check module/scripts/search.mjs && node --check module/scripts/change-plan.mjs && node --check module/scripts/snapshot.mjs && node --check module/scripts/storage-adapter.mjs && node --check module/scripts/app.mjs && node --check module/scripts/main.mjs && node --check tools/check-lang.mjs && node --check tools/package.mjs && tsc --noEmit",
+    "check": "node tools/sync-shared.mjs --check && node tools/check-lang.mjs && node --check module/scripts/catalog.mjs && node --check module/scripts/outline.mjs && node --check module/scripts/search.mjs && node --check module/scripts/change-plan.mjs && node --check module/scripts/snapshot.mjs && node --check module/scripts/storage-adapter.mjs && node --check module/scripts/app.mjs && node --check module/scripts/main.mjs && node --check tools/check-lang.mjs && node --check tools/package.mjs && tsc --noEmit",
+    "sync:shared": "node tools/sync-shared.mjs",
     "package": "node tools/package.mjs"
   },
   "devDependencies": {
