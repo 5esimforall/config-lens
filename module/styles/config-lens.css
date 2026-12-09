@@ -1094,10 +1094,19 @@
   min-width: 0;
   border: 1px solid var(--bf-line);
   border-radius: 5px;
-  background: var(--bf-field);
+  background-color: var(--bf-field);
   color: var(--bf-text);
   padding: 5px 8px;
   font-size: 12px;
+}
+
+.cl-select {
+  padding-right: 28px;
+}
+
+.cl-select:hover:not(:disabled) {
+  border-color: var(--bf-accent);
+  background-color: var(--bf-hover);
 }
 
 .cl-input:focus-visible,

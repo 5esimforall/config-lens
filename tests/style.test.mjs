@@ -63,3 +63,9 @@ test("type scale stays on the shared steps", () => {
   assert.deepEqual([...sizes].sort(), ["11px", "12px", "13px", "14px", "16px", "inherit"]);
   assert.doesNotMatch(css, /opacity: 0\.(?:6|7|8)\d?;\s*\}/, "muted text uses the muted token, not opacity");
 });
+
+test("select controls preserve the shared chevron and define hover feedback", () => {
+  assert.match(css, /\.cl-input,\s*\.cl-select,\s*\.cl-textarea \{[^}]*background-color: var\(--bf-field\);/);
+  assert.match(css, /\.cl-select \{\s*padding-right: 28px;/);
+  assert.match(css, /\.cl-select:hover:not\(:disabled\) \{\s*border-color: var\(--bf-accent\);\s*background-color: var\(--bf-hover\);/);
+});
